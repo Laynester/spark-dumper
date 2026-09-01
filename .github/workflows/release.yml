@@ -1,10 +1,25 @@
-name: release
+# Auto-release: every master push whose CI run succeeds becomes the next
+# patch release (v0.1.0 -> v0.1.1 -> ...). The workflow computes the next
+# version, bumps the workspace crate versions, builds the per-OS binaries,
+# tags, and attaches them to a GitHub Release.
+#
+# No manual tags needed. The version-bump commit is pushed with the
+# repository's GITHUB_TOKEN, and events triggered by that token do not start
+# new workflow runs, so each push produces exactly one release.
+name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_run:
+    workflows: ['CI']
+    types: [completed]
+    branches: [master]
   workflow_dispatch:
+
+# Each push releases at most once: if a newer push lands while this workflow
+# is queued, runs for the older SHA are cancelled in favour of the newest.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -13,8 +28,69 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Compute the next version up front; only runs when the triggering CI run
+  # actually succeeded (or was manually dispatched). The release jobs below
+  # only run when there is something to release — HEAD not already tagged.
+  compute-version:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    outputs:
+      next: ${{ steps.version.outputs.next }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next version
+        id: version
+        run: |
+          if git describe --tags --exact-match HEAD >/dev/null 2>&1; then
+            echo "HEAD is already tagged -- nothing to release"
+            echo "next=" >> "$GITHUB_OUTPUT"
+          else
+            echo "next=$(.github/scripts/next-version.sh)" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Bump the workspace crate versions, commit, tag, and push — only when
+  # compute-version produced a version. The tag push below is the source of
+  # truth the build matrix checks out.
+  bump-and-tag:
+    needs: compute-version
+    if: ${{ needs.compute-version.outputs.next != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Bump workspace versions
+        env:
+          NEXT: ${{ needs.compute-version.outputs.next }}
+        run: .github/scripts/bump-versions.sh "${NEXT#v}"
+
+      - name: Commit version + tag
+        env:
+          NEXT: ${{ needs.compute-version.outputs.next }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add director-rifx/Cargo.toml director-core/Cargo.toml director-dump/Cargo.toml Cargo.lock
+          if git diff --cached --quiet; then
+            echo "no version changes to commit (versions already at ${NEXT})"
+          else
+            git commit -m "chore(release): ${NEXT}"
+          fi
+          git tag "${NEXT}"
+          git push origin HEAD:master
+          git push origin "${NEXT}"
+
   build:
     name: build (${{ matrix.os }} / ${{ matrix.target }})
+    needs: [compute-version, bump-and-tag]
+    if: ${{ needs.compute-version.outputs.next != '' && needs.bump-and-tag.result == 'success' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -33,6 +109,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.compute-version.outputs.next }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -51,7 +129,7 @@ jobs:
 
       - name: Get version
         id: version
-        run: echo "VERSION=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+        run: echo "VERSION=${{ needs.compute-version.outputs.next }}" >> "$GITHUB_OUTPUT"
 
       - name: Package (macOS / Linux)
         if: runner.os != 'Windows'
@@ -101,24 +179,26 @@ jobs:
           path: ${{ env.ASSET }}
           if-no-files-found: error
 
-      - name: Upload to Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: ${{ env.ASSET }}
-
+  # Collect every built asset and create the GitHub Release for the tag
+  # pushed by bump-and-tag, with generated release notes.
   release:
-    name: attach installers + README
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: build
+    name: attach binaries + installers + README
+    needs: [compute-version, build]
+    if: ${{ needs.compute-version.outputs.next != '' && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Attach installers + README to release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/download-artifact@v4
         with:
-          files: |
-            install.sh
-            install.ps1
-            README.md
+          path: assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEXT: ${{ needs.compute-version.outputs.next }}
+        run: |
+          gh release create "${NEXT}" --generate-notes --title "${NEXT}" \
+            assets/*.tar.gz assets/*.zip \
+            install.sh install.ps1 README.md
