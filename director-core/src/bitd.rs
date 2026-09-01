@@ -25,6 +25,14 @@ pub struct BitmapInfo {
     pub reg_x: i16,
     pub reg_y: i16,
     pub pitch: u16,
+    /// D5+ updateFlags bit 0x10: 32-bit bitmaps with this set use their
+    /// alpha channel; without it the alpha plane is ignored and the bitmap
+    /// renders as opaque RGB keyed by an edge-color matte (DirPlayer
+    /// drawing.rs: `32 && !use_alpha`). hh_patch_uk's pelle_kyltti1 (the
+    /// Pellehyppy sign tab) is 32-bit with updateFlags=0x40 → use_alpha
+    /// false: its alpha plane covers only a corner diamond while the RGB
+    /// planes hold the full sign — using the alpha keyed the whole sign away.
+    pub use_alpha: bool,
 }
 
 /// Decoded RGBA pixel data ready for image output.
@@ -448,6 +456,12 @@ pub fn parse_d7_bitmap_info(data: &[u8]) -> BitmapInfo {
     }
 
     if raw_pitch & 0x8000 != 0 {
+        // updateFlags at 22 (D5+): bit 0x10 = useAlpha (LibreShockwave
+        // BitmapInfo::parse). 32-bit bitmaps without it ignore their alpha
+        // plane (see struct doc for pelle_kyltti1).
+        if data.len() >= 23 {
+            info.use_alpha = data.get(22).copied().unwrap_or(0) & 0x10 != 0;
+        }
         // bitDepth at 23, clutId at 26/27 (palette member CAST NUMBER)
         info.bits_per_pixel = data.get(23).copied().unwrap_or(1);
         info.has_palette = true;

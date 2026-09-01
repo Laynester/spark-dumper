@@ -195,15 +195,19 @@ fn resolve_unlinked_defaults(
     out
 }
 
-/// LibreShockwave resolveFromChunkId + paletteFromChunk: palettes resolved
-/// through the KEY* chain get the gray tail fill (indices 246-254).
+/// Resolve a palette through the KEY* chain. The raw CLUT colors are kept
+/// verbatim — DirPlayer (+ real Director) render a black CLUT entry as black,
+/// and the events window's red palette GENUINELY uses index 249 = black for
+/// its border. (LibreShockwave's paletteFromChunk "tail fill" — replacing
+/// black entries at 246-254 with SystemMac greys on the theory they're
+/// unwritten — is a heuristic this project does NOT follow; it turned the
+/// window border grey.)
 fn resolve_from_key(
     res: u32,
     member_clut: &std::collections::HashMap<u32, u32>,
     clut_by_id: &std::collections::HashMap<u32, Vec<(u8, u8, u8)>>,
 ) -> Option<Vec<(u8, u8, u8)>> {
-    let colors = member_clut.get(&res).and_then(|c| clut_by_id.get(c))?;
-    Some(clut::mac_like_tail_fill(colors))
+    member_clut.get(&res).and_then(|c| clut_by_id.get(c)).cloned()
 }
 
 /// LibreShockwave PaletteResolver::resolveExact(paletteId) for a stored
@@ -211,8 +215,8 @@ fn resolve_from_key(
 /// member number = stored, and the fallbacks use paletteId (= stored - 1).
 /// Order: member number (KEY* CLUT child) -> chunk id == paletteId (KEY* CLUT
 /// child) -> CLUT chunk with resource id == paletteId or paletteId+1 ->
-/// palette member at index paletteId (its KEY* CLUT child). All results go
-/// through paletteFromChunk (gray tail fill).
+/// palette member at index paletteId (its KEY* CLUT child). Colors are raw
+/// CLUT values (no tail fill — see resolve_from_key).
 fn resolve_exact_colors(
     clut_id: i16,
     member_num_map: &std::collections::HashMap<u32, u32>,
@@ -231,6 +235,25 @@ fn resolve_exact_colors(
     {
         return Some(colors);
     }
+    // 1b. Stored-minus-one refs (v31 quirk): some v31 CCTs store the palette
+    //     member's number MINUS one on families of bitmaps authored against
+    //     the palette at `stored + 1` — every ctlg_dyndeal_* digit/button
+    //     stores 32 while the ctlg_dyndeal background — and v14's same-named
+    //     members — store the palette member number 33/34 directly, all
+    //     rendering the same red deal bubble (verified identical against the
+    //     LibreShockwave cast_export2 baseline). The stored member is a real
+    //     non-palette member (e.g. a bitmap) with no CLUT child, so the
+    //     direct chain fails; accept the next member only when the stored
+    //     member itself EXISTS in the member table AND the next one owns a
+    //     palette, then fall through unchanged otherwise.
+    if member_num_map.contains_key(&(clut_id as u32)) {
+        if let Some(colors) = member_num_map
+            .get(&(clut_id as u32 + 1))
+            .and_then(|res| resolve_from_key(*res, member_clut, clut_by_id))
+        {
+            return Some(colors);
+        }
+    }
     // 2. resolveFromChunkId(paletteId): KEY* owner chunk id == paletteId.
     if palette_id > 0 {
         if let Some(colors) = resolve_from_key(palette_id as u32, member_clut, clut_by_id) {
@@ -241,7 +264,7 @@ fn resolve_exact_colors(
     for id in [palette_id, palette_id + 1] {
         if id > 0 {
             if let Some(colors) = clut_by_id.get(&(id as u32)) {
-                return Some(clut::mac_like_tail_fill(colors));
+                return Some(colors.clone());
             }
         }
     }
@@ -687,14 +710,37 @@ fn export_cast_members(root: &Chunk, base: &Path, lasm: bool) -> Result<(), Box<
     let stxt_chunks = root.children_by(b"STXT").to_vec();
     let mut text_member_index = 0usize;
 
+    // Shared CCTs physically contain chunks from OTHER casts (e.g.
+    // hh_furni_xx_window_basic.cct holds window_70s_wide text members). Those
+    // foreign chunks are not in this cast's CAS* list. The old fallback — the
+    // chunk-position ordinal — collided with real CAS*-mapped numbers
+    // (window_70s_wide.data and window_basic.props both exported as 0009),
+    // and the bundler's one-file-per-member-number dedupe silently dropped
+    // one of them (window_basic.props vanished, so solveInk fell back to ink
+    // 8 and the window glass lost its matte: white instead of sky). Give
+    // foreign chunks numbers past the end of the CAS* range so every member
+    // exports and no two share a number.
+    let mut used_numbers: std::collections::HashSet<u32> = member_num_of.values().copied().collect();
+    let mut next_free = used_numbers.iter().copied().max().unwrap_or(0) + 1;
+    let mut assign_next_free = move || {
+        while used_numbers.contains(&next_free) {
+            next_free += 1;
+        }
+        let n = next_free;
+        used_numbers.insert(n);
+        next_free += 1;
+        n
+    };
+
     for (i, cast_chunk) in root.children_by(b"CASt").iter().enumerate() {
         let member_id = cast_chunk.source_id.unwrap_or(i as u32);
         let Ok(cm) = cast::read_cast_member(cast_chunk) else { continue };
-        let ordinal = i as u32 + 1;
         // The export prefix is the real Lingo member number when the CAS*
-        // map knows this member; the chunk-position ordinal only as a
-        // fallback for chunks the map doesn't list.
-        let member_number = member_num_of.get(&member_id).copied().unwrap_or(ordinal);
+        // map knows this member; a unique free number for foreign chunks.
+        let member_number = member_num_of
+            .get(&member_id)
+            .copied()
+            .unwrap_or_else(|| assign_next_free());
 
         // Member name comes from the CASt info block (D4+), not Lnam (Lnam is
         // the Lingo script-name table).
@@ -750,12 +796,13 @@ fn export_cast_members(root: &Chunk, base: &Path, lasm: bool) -> Result<(), Box<
                 // floor_lamp's all-black table; the true olive/teal basement
                 // table ended up under "topwindows"). Resolve by the member's
                 // REAL number so each .pal carries its own table.
+                // Raw CLUT values (no tail fill — see resolve_from_key).
                 let colors = member_num_map
                     .get(&member_number)
                     .and_then(|res| member_clut.get(res))
                     .and_then(|clut| clut_by_id.get(clut))
-                    .map(|c| clut::mac_like_tail_fill(c))
-                    .or_else(|| member_clut.get(&member_id).and_then(|c| clut_by_id.get(c)).map(|c| clut::mac_like_tail_fill(c)));
+                    .cloned()
+                    .or_else(|| member_clut.get(&member_id).and_then(|c| clut_by_id.get(c)).cloned());
                 let r = export_palette(&dir, &base_name, colors.as_ref());
                 r
             }
@@ -855,7 +902,7 @@ pub fn report_palettes(root: &Chunk) {
         let clut_key = if info.has_palette { info.palette_id } else { 1 };
         let palette_used: Option<&[(u8, u8, u8)]> = if clut_key > 0 {
             // Full LibreShockwave resolveExact chain: member number -> chunk id
-            // -> CLUT res id -> palette member index (all with gray tail fill),
+            // -> CLUT res id -> palette member index (raw CLUT colors),
             // then the unlinked-mac-like aggregation, then SystemMac.
             let owned = resolve_exact_colors(
                 clut_key,
@@ -1200,7 +1247,7 @@ fn export_bitmap(
     };
     let member_palette: &[(u8, u8, u8)] = if clut_key > 0 {
         // Full LibreShockwave resolveExact chain: member number -> chunk id ->
-        // CLUT res id -> palette member index (all with the gray tail fill),
+        // CLUT res id -> palette member index (raw CLUT colors),
         // then the unlinked-mac-like aggregation, then SystemMac.
         owned_palette = resolve_exact_colors(
             clut_key,
@@ -1226,7 +1273,7 @@ fn export_bitmap(
             .map(|p| p.colors.as_slice())
             .unwrap_or(fallback_palette)
     };
-    let rgba = bitd::decode_to_rgba(
+    let mut rgba = bitd::decode_to_rgba(
         &pixel_data,
         width,
         height,
@@ -1236,6 +1283,21 @@ fn export_bitmap(
         director_version,
     )
     .map_err(|e| format!("decode: {e}"))?;
+
+    // 32-bit bitmaps whose updateFlags clear useAlpha have NO usable alpha
+    // channel — DirPlayer renders them as opaque RGB and keys the background
+    // at RENDER time on the pixel-0,0 color (drawing.rs `32 && !use_alpha` →
+    // matte). The exporter must NOT matte/key; it exports the pure image, and
+    // the runtime does the keying. hh_patch_uk pelle_kyltti1's alpha plane
+    // covers only a stray corner diamond while its RGB planes hold the full
+    // sign — exporting the alpha channel made the sign vanish into a sliver.
+    // Export the RGB planes fully opaque; the runtime's ink-8 matte (pixel-
+    // (0,0) flood) then keys the background like DirPlayer.
+    if bpp == 32 && !info.use_alpha {
+        for px in rgba.chunks_mut(4) {
+            px[3] = 255;
+        }
+    }
 
     fs::create_dir_all(dir)?;
     let png_path = dir.join(format!("{base_name}.png"));

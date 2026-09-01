@@ -142,25 +142,6 @@ pub fn system_mac_palette() -> Palette {
     builtin_palette(-1).expect("SystemMac palette is embedded")
 }
 
-/// LibreShockwave `paletteFromChunk` tail fill: palettes resolved through the
-/// KEY*-chain (member-number, chunk-id, palette-member-index) have black
-/// entries at indices 246-254 replaced with the SystemMac color at the same
-/// index. The unlinked-mac-like fallback does NOT apply this fill (LS builds
-/// that palette directly from the raw chunk colors), so it is applied only at
-/// chain resolution sites, not in read_clut itself.
-pub fn mac_like_tail_fill(colors: &[(u8, u8, u8)]) -> Vec<(u8, u8, u8)> {
-    if colors.len() != 256 {
-        return colors.to_vec();
-    }
-    let mac = system_mac_palette().colors;
-    let mut out = colors.to_vec();
-    for i in 246..=254 {
-        if i < out.len() && out[i] == (0, 0, 0) && i < mac.len() && mac[i] != (0, 0, 0) {
-            out[i] = mac[i];
-        }
-    }
-    out
-}
 
 fn read_u16_be(data: &[u8], pos: &mut usize) -> u16 {
     let v = u16::from_be_bytes([data[*pos], data[*pos + 1]]);
