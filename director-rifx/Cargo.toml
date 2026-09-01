@@ -1,6 +1,6 @@
 [package]
 name = "director-rifx"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 description = "RIFX container format I/O for Director/Shockwave files"
 
