@@ -594,6 +594,12 @@ mod tests {
     #[test]
     fn decode_member4_people2() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../director-files/hh_people_2.cct");
+        if !std::path::Path::new(path).exists() {
+            // The corpus is gitignored and only present on machines that have
+            // it (CI checkouts don't), so skip rather than fail the build.
+            eprintln!("skipping decode_member4_people2: {path} not present");
+            return;
+        }
         let data = std::fs::read(path).expect("read test file");
         let root = director_rifx::read_bytes(&data).expect("parse");
 
