@@ -602,6 +602,7 @@ fn member_folder(t: cast::CastMemberType) -> &'static str {
         cast::CastMemberType::Palette => "palettes",
         cast::CastMemberType::Font => "fonts",
         cast::CastMemberType::Shape => "shapes",
+        cast::CastMemberType::FilmLoop => "filmloops",
         _ => "other",
     }
 }
@@ -616,6 +617,7 @@ fn member_type_name(t: cast::CastMemberType) -> &'static str {
         cast::CastMemberType::Palette => "palette",
         cast::CastMemberType::Font => "font",
         cast::CastMemberType::Shape => "shape",
+        cast::CastMemberType::FilmLoop => "filmloop",
         _ => "member",
     }
 }
@@ -662,6 +664,7 @@ fn export_cast_members(root: &Chunk, base: &Path, lasm: bool) -> Result<(), Box<
     let mut member_stxt: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut member_snd: std::collections::HashMap<u32, (u32, [u8; 4])> = std::collections::HashMap::new();
     let mut member_xmed: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut member_scvw: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     for key_chunk in root.children_by(b"KEY*") {
         if let Ok(kt) = key::read_key(key_chunk) {
             for e in &kt.entries {
@@ -673,6 +676,7 @@ fn export_cast_members(root: &Chunk, base: &Path, lasm: bool) -> Result<(), Box<
                         member_snd.insert(e.parent_index, (e.child_index, e.child_tag));
                     }
                     b"XMED" => { member_xmed.insert(e.parent_index, e.child_index); }
+                    b"SCVW" => { member_scvw.insert(e.parent_index, e.child_index); }
                     _ => {}
                 }
             }
@@ -808,6 +812,9 @@ fn export_cast_members(root: &Chunk, base: &Path, lasm: bool) -> Result<(), Box<
             }
             cast::CastMemberType::Font => export_font(root, &cm, &dir, &base_name, &member_xmed, member_id),
             cast::CastMemberType::Shape => export_shape(&cm, &dir, &base_name),
+            cast::CastMemberType::FilmLoop => {
+                export_filmloop(root, &cm, &dir, &base_name, member_scvw.get(&member_id).copied())
+            }
             _ => Ok(()),
         };
 
@@ -1837,6 +1844,213 @@ fn export_shape(cm: &cast::CastMember, dir: &Path, base_name: &str) -> Result<()
     fs::create_dir_all(dir)?;
     fs::write(dir.join(format!("{base_name}.txt")), info.to_text())?;
     Ok(())
+}
+
+// Film loop export (filmloops) → .txt
+// ---------------------------------------------------------------------------
+
+/// One sprite record of a film-loop frame: a cast member drawn at a position
+/// on the loop's mini-stage (the SCVW score), scaled to the record's display
+/// size, with the record's own ink/blend.
+struct FilmLoopSprite {
+    member: u16,
+    x: i16,
+    y: i16,
+    w: u16,
+    h: u16,
+    ink: u8,
+    blend: u8,
+}
+
+/// Film loops export as `filmloops/NNNN_filmloop_<name>.txt` with the loop's
+/// display size (the CASt initialRect) and the full per-frame sprite
+/// composition from the member's SCVW child — a mini-score whose sprite
+/// records carry the frame cast member ids, positions, display sizes and inks
+/// (e.g. hh_room_gold member 19 "waterloop": 48 frames of 8 matte tiles
+/// scrolling across the pool). The `frames:` line is the deduped member
+/// sequence for simple playback; the `frame N:` blocks are what the renderer
+/// composes.
+fn export_filmloop(
+    root: &Chunk,
+    cm: &cast::CastMember,
+    dir: &Path,
+    base_name: &str,
+    scvw_res: Option<u32>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    fs::create_dir_all(dir)?;
+
+    // D5+ cast data: [u32 type][u32 infoSize][u32 dataSize][info][data]. The
+    // film loop's data block starts with its initialRect (u16 top, left,
+    // bottom, right — big-endian, like the rest of the member data).
+    let mut width = 0u16;
+    let mut height = 0u16;
+    let mut origin_x = 0u16;
+    let mut origin_y = 0u16;
+    if cm.cast_info_size > 0 && cm.cast_data_size > 0 && cm.raw_data.len() >= 12 {
+        let start = 12 + cm.cast_info_size as usize;
+        let len = cm.cast_data_size as usize;
+        let block = if start + len <= cm.raw_data.len() {
+            &cm.raw_data[start..start + len]
+        } else {
+            &[]
+        };
+        if block.len() >= 8 {
+            let top = u16::from_be_bytes([block[0], block[1]]);
+            let left = u16::from_be_bytes([block[2], block[3]]);
+            let bottom = u16::from_be_bytes([block[4], block[5]]);
+            let right = u16::from_be_bytes([block[6], block[7]]);
+            origin_x = left;
+            origin_y = top;
+            width = right.saturating_sub(left);
+            height = bottom.saturating_sub(top);
+        }
+    }
+
+    let mut frame_sprites: Vec<Vec<FilmLoopSprite>> = Vec::new();
+    if let Some(res) = scvw_res {
+        if let Some(scvw) = root.children_by(b"SCVW").into_iter().find(|c| c.source_id == Some(res)) {
+            frame_sprites = parse_scvw_frames(scvw.data());
+        }
+    }
+
+    // Deduped member sequence (first member of each frame, consecutive repeats
+    // collapsed) for simple frame-list consumers.
+    let mut frames: Vec<u16> = Vec::new();
+    for sprites in &frame_sprites {
+        if let Some(first) = sprites.first() {
+            if frames.last() != Some(&first.member) {
+                frames.push(first.member);
+            }
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!("width: {width}\nheight: {height}\n"));
+    out.push_str(&format!("originX: {origin_x}\noriginY: {origin_y}\n"));
+    out.push_str(&format!("frames: {}\n", frame_sprites.len()));
+    if !frames.is_empty() {
+        out.push_str("members:");
+        for f in &frames {
+            out.push_str(&format!(" {f}"));
+        }
+        out.push('\n');
+    }
+    for (i, sprites) in frame_sprites.iter().enumerate() {
+        if sprites.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("frame {}:\n", i + 1));
+        for s in sprites {
+            out.push_str(&format!(
+                "  sprite: member={} x={} y={} w={} h={} ink={} blend={}\n",
+                s.member, s.x, s.y, s.w, s.h, s.ink, s.blend
+            ));
+        }
+    }
+    fs::write(dir.join(format!("{base_name}.txt")), out)?;
+    Ok(())
+}
+
+/// Parse a D6+ SCVW mini-score into per-frame sprite records.
+///
+/// Layout (ScummVM Score::loadFrames / Frame::readChannelD7): the SCVW starts
+/// with the sprite-detail index (u32 listStart at offset 8), the frame header
+/// lives at the first detail offset, and frames follow as [u16 size][(u16 chSize,
+/// u16 chOffset, chSize bytes)...]. Channel data is a run of consecutive
+/// 48-byte sprite-channel slots starting at absolute offset 288; each slot's
+/// fields sit at slot-relative offsets (0 spriteType, 1 ink&0x3f, 6 member,
+/// 12 y, 14 x, 16 h, 18 w, 21 blend). We keep the cast-member sprites
+/// (spriteType 0x10) that carry a real member id.
+fn parse_scvw_frames(data: &[u8]) -> Vec<Vec<FilmLoopSprite>> {
+    let read_u16 = |p: usize| u16::from_be_bytes([data[p], data[p + 1]]);
+    let read_u32 = |p: usize| u32::from_be_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]);
+
+    if data.len() < 12 {
+        return Vec::new();
+    }
+    let list_start = read_u32(8) as usize;
+    let index_start = list_start + 12;
+    if data.len() < index_start + 8 {
+        return Vec::new();
+    }
+    let list_size = read_u32(list_start + 4) as usize;
+    let frame_data_offset = index_start + list_size * 4;
+    let first_off = read_u32(index_start) as usize;
+    let hp = frame_data_offset + first_off;
+    if data.len() < hp + 20 {
+        return Vec::new();
+    }
+    let num_of_frames = read_u32(hp + 8);
+    let num_channels = read_u16(hp + 16);
+    let first_frame_pos = hp + 20; // both version branches consume one trailing u16
+
+    const MAIN: usize = 288; // kMainChannelSizeD7
+    const SPR: usize = 48;   // kSprChannelSizeD7
+
+    let mut frames: Vec<Vec<FilmLoopSprite>> = Vec::new();
+    let mut p = first_frame_pos;
+    for _ in 0..num_of_frames {
+        if p + 2 > data.len() {
+            break;
+        }
+        let mut frame_size = read_u16(p) as usize;
+        if frame_size == 0 {
+            break;
+        }
+        frame_size -= 2;
+        p += 2;
+        let frame_end = p + frame_size;
+        let mut sprites: Vec<FilmLoopSprite> = Vec::new();
+        while p + 4 <= frame_end && p + 4 <= data.len() {
+            let ch_size = read_u16(p) as usize;
+            let ch_off = read_u16(p + 2) as usize;
+            p += 4;
+            let data_start = p;
+            p = (p + ch_size).min(frame_end);
+
+            let mut slot = 0usize;
+            while slot * SPR < ch_size {
+                let slot_abs = ch_off + slot * SPR;
+                if slot_abs >= MAIN && slot_abs < MAIN + num_channels as usize * SPR {
+                    let di = slot * SPR;
+                    let field = |i: usize| -> Option<u8> {
+                        if i < ch_size && data_start + di + i < data.len() {
+                            Some(data[data_start + di + i])
+                        } else {
+                            None
+                        }
+                    };
+                    let be16 = |i: usize| -> Option<u16> {
+                        Some(((field(i)? as u16) << 8) | field(i + 1)? as u16)
+                    };
+                    let be16s = |i: usize| -> Option<i16> { be16(i).map(|v| v as i16) };
+                    let sprite_type = field(0);
+                    let member = be16(6);
+                    if sprite_type == Some(0x10) {
+                        if let (Some(m), Some(x), Some(y), Some(w), Some(h)) =
+                            (member, be16s(14), be16s(12), be16(18), be16(16))
+                        {
+                            if m > 0 && m < 10000 && w > 0 && h > 0 {
+                                sprites.push(FilmLoopSprite {
+                                    member: m,
+                                    x,
+                                    y,
+                                    w,
+                                    h,
+                                    ink: field(1).map(|v| v & 0x3f).unwrap_or(0),
+                                    blend: field(21).unwrap_or(0),
+                                });
+                            }
+                        }
+                    }
+                }
+                slot += 1;
+            }
+        }
+        frames.push(sprites);
+        p = frame_end;
+    }
+    frames
 }
 
 /// Raw member data (fonts fall back here only when no linked PFR1 XMED payload
