@@ -29,7 +29,7 @@ sparkd <input file or directory> <output-directory> [-j N]
 
 - `input` — a single `.cct` / `.dcr` / `.cst` file, or a directory tree (walked recursively).
 - `output-directory` — where the export goes.
-- `-j N` — worker threads for directory exports (default 1).
+- `-j N` — worker threads for directory exports (default: one per CPU core).
 
 Examples:
 
@@ -37,8 +37,8 @@ Examples:
 # export one cast file
 sparkd my_project.cct ./exported
 
-# export a whole tree of casts, 18 threads
-sparkd ./shockwave_dir ./exported -j 18
+# export a whole tree of casts, on every core
+sparkd ./shockwave_dir ./exported
 ```
 
 Each input cast exports a LibreShockwave-style project folder:

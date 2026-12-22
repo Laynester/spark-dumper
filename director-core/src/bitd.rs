@@ -304,6 +304,17 @@ fn decode_32bit(
     Ok(rgba)
 }
 
+/// How a 2-bit or 4-bit pixel value selects its palette entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexScale {
+    /// Built-in palettes: values are spread over the whole table (4-bit 1 is
+    /// entry 17), where the low-depth levels of the system palettes sit.
+    System,
+    /// A palette cast member: the value IS the slot. Its few colours are packed
+    /// into the first slots and the rest of the table is unused.
+    Raw,
+}
+
 /// Decode BITD pixel data to RGBA for any supported bit depth.
 /// 1/2/4/8 bpp use the palette; 16 bpp is 5-5-5; 32 bpp is ARGB bytes.
 ///
@@ -322,6 +333,7 @@ pub fn decode_to_rgba(
     bpp: u8,
     pitch: usize,
     palette: &[(u8, u8, u8)],
+    scale: IndexScale,
     director_version: u16,
 ) -> Result<Vec<u8>, ParseError> {
     match bpp {
@@ -347,8 +359,9 @@ pub fn decode_to_rgba(
             // 4-bit at multiples of 17 — so raw index 3 of a SystemMac member
             // resolves to palette[255] (black), NOT palette[3] (yellow).
             // Without this, e.g. hh_interface's info_stand_txt_bg and the pet
-            // shadow masks render yellow instead of black. 8-bit stays raw.
-            let indices: Vec<u8> = if bpp == 2 || bpp == 4 {
+            // shadow masks render yellow instead of black. 8-bit stays raw, and
+            // so does low-depth art on a palette member (see IndexScale::Raw).
+            let indices: Vec<u8> = if scale == IndexScale::System && (bpp == 2 || bpp == 4) {
                 let max = if bpp == 2 { 3u32 } else { 15u32 };
                 indices
                     .iter()
@@ -365,9 +378,10 @@ pub fn decode_to_rgba(
     }
 }
 
-/// Decode a BITD chunk using the given palette and metadata.
+/// Decode a BITD chunk using the given palette and metadata. `scale` says
+/// whether that palette is a built-in table or a palette cast member.
 /// Returns RGBA pixels ready for image export.
-pub fn decode_bitmap(chunk: &Chunk, info: &BitmapInfo, palette: &[(u8, u8, u8)]) -> Result<DecodedBitmap, ParseError> {
+pub fn decode_bitmap(chunk: &Chunk, info: &BitmapInfo, palette: &[(u8, u8, u8)], scale: IndexScale) -> Result<DecodedBitmap, ParseError> {
     let data = chunk.data();
     let width = info.width as usize;
     let height = info.height as usize;
@@ -379,7 +393,7 @@ pub fn decode_bitmap(chunk: &Chunk, info: &BitmapInfo, palette: &[(u8, u8, u8)])
         if min_pitch % 2 == 1 { min_pitch + 1 } else { min_pitch }
     };
 
-    let rgba = decode_to_rgba(data, width, height, bpp, pitch, palette, 0)?;
+    let rgba = decode_to_rgba(data, width, height, bpp, pitch, palette, scale, 0)?;
 
     Ok(DecodedBitmap {
         width,
@@ -540,7 +554,7 @@ mod tests {
         // SystemWinD5 palette (entry 0 white, entry 1 cyan) would map idx 1
         // to cyan if the palette were wrongly applied.
         let palette = [(255, 255, 255), (0, 255, 255)];
-        let rgba = decode_to_rgba(&data, 8, 1, 1, 1, &palette, 0).expect("decode");
+        let rgba = decode_to_rgba(&data, 8, 1, 1, 1, &palette, IndexScale::System, 0).expect("decode");
         let mut px = rgba.chunks_exact(4);
         let expected = [
             [0, 0, 0, 255],      // bit=1 -> black
@@ -569,7 +583,7 @@ mod tests {
         let data = [0x1Bu8];
         let system_mac = crate::clut::system_mac_palette();
         let palette = system_mac.colors;
-        let rgba = decode_to_rgba(&data, 4, 1, 2, 1, &palette, 0).expect("decode");
+        let rgba = decode_to_rgba(&data, 4, 1, 2, 1, &palette, IndexScale::System, 0).expect("decode");
         let mut px = rgba.chunks_exact(4);
         // raw 0 -> palette[0]   (white)
         // raw 1 -> palette[85]  (mid gray)
@@ -589,6 +603,26 @@ mod tests {
         assert_eq!(p255, (0, 0, 0));
         assert_eq!(p3, palette[3]);
         assert_ne!(p3, (0, 0, 0));
+    }
+
+    /// Regression: a low-depth member with a palette of its OWN stores raw
+    /// slot numbers. rare_snowrug is 4-bit on a 13-colour table in slots 0..12:
+    /// spreading its values over 0..255 landed every one on an empty (black)
+    /// slot, so the rug, the ice hole and the Lost Tribe skull exported black.
+    #[test]
+    fn low_depth_indices_are_raw_slots_in_a_custom_palette() {
+        let mut palette = vec![(0u8, 0u8, 0u8); 256];
+        palette[0] = (255, 255, 255);
+        palette[4] = (215, 235, 255);
+        palette[12] = (98, 211, 224);
+        // 4-bit pixels 0, 4, 12, 15
+        let rgba = decode_to_rgba(&[0x04, 0xCF], 4, 1, 4, 2, &palette, IndexScale::Raw, 0).expect("decode");
+        let px: Vec<&[u8]> = rgba.chunks_exact(4).collect();
+        assert_eq!(px, [&[255u8, 255, 255, 255][..], &[215, 235, 255, 255], &[98, 211, 224, 255], &[0, 0, 0, 255]]);
+        // 2-bit pixels 0, 1, 2, 3
+        let palette = [(1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4)];
+        let rgba = decode_to_rgba(&[0x1B], 4, 1, 2, 1, &palette, IndexScale::Raw, 0).expect("decode");
+        assert_eq!(rgba.chunks_exact(4).map(|p| p[0]).collect::<Vec<_>>(), [1, 2, 3, 4]);
     }
 
     #[test]

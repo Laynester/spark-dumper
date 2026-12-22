@@ -45,7 +45,7 @@ struct Cli {
     #[arg(short = 'c', long = "compress-out")]
     compress_out: Option<PathBuf>,
 
-    /// Worker threads for directory export (default 1)
+    /// Worker threads for directory export (default: one per CPU core)
     #[arg(short = 'j', long)]
     threads: Option<usize>,
 
@@ -370,7 +370,11 @@ fn run_directory(cli: &Cli, dir: &Path, export_root: &Path) -> Result<(), Box<dy
     collect_director_files(dir, &mut files)?;
     files.sort();
 
-    let threads = cli.threads.unwrap_or(1).max(1);
+    let threads = cli
+        .threads
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        .max(1);
+    let batches = plan_batches(files, dir);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let ok = std::sync::atomic::AtomicUsize::new(0);
     let skip = std::sync::atomic::AtomicUsize::new(0);
@@ -378,25 +382,24 @@ fn run_directory(cli: &Cli, dir: &Path, export_root: &Path) -> Result<(), Box<dy
     use std::sync::atomic::Ordering::Relaxed;
 
     std::thread::scope(|s| {
-        let files = &files;
+        let batches = &batches;
         for _ in 0..threads {
             s.spawn(|| loop {
-                let i = next.fetch_add(1, Relaxed);
-                if i >= files.len() {
-                    break;
-                }
-                match export_one(&files[i], dir, export_root, cli.lasm) {
-                    ExportOutcome::Ok => {
-                        ok.fetch_add(1, Relaxed);
-                        println!("OK   {}", files[i].display());
-                    }
-                    ExportOutcome::Skipped(reason) => {
-                        skip.fetch_add(1, Relaxed);
-                        println!("SKIP ({reason}): {}", files[i].display());
-                    }
-                    ExportOutcome::Failed(e) => {
-                        fail.fetch_add(1, Relaxed);
-                        println!("FAIL {}: {e}", files[i].display());
+                let Some(batch) = batches.get(next.fetch_add(1, Relaxed)) else { break };
+                for file in batch {
+                    match export_one(file, dir, export_root, cli.lasm) {
+                        ExportOutcome::Ok => {
+                            ok.fetch_add(1, Relaxed);
+                            println!("OK   {}", file.display());
+                        }
+                        ExportOutcome::Skipped(reason) => {
+                            skip.fetch_add(1, Relaxed);
+                            println!("SKIP ({reason}): {}", file.display());
+                        }
+                        ExportOutcome::Failed(e) => {
+                            fail.fetch_add(1, Relaxed);
+                            println!("FAIL {}: {e}", file.display());
+                        }
                     }
                 }
             });
@@ -411,6 +414,33 @@ fn run_directory(cli: &Cli, dir: &Path, export_root: &Path) -> Result<(), Box<dy
         ok + skip + fail
     );
     Ok(())
+}
+
+/// Split the work so that threads never write the same folder: `a.cct` and
+/// `a.dcr` side by side both export to `a/`, so they stay together, in order
+/// (names are compared the way a case-insensitive disk does). The largest
+/// batches come first, or one big cast started last would hold up the end.
+fn plan_batches(files: Vec<PathBuf>, dir: &Path) -> Vec<Vec<PathBuf>> {
+    let mut batches: std::collections::BTreeMap<String, (u64, Vec<PathBuf>)> = Default::default();
+    for file in files {
+        let folder = export_folder(&file, dir).to_string_lossy().to_lowercase();
+        let batch = batches.entry(folder).or_default();
+        batch.0 += std::fs::metadata(&file).map_or(0, |m| m.len());
+        batch.1.push(file);
+    }
+    let mut batches: Vec<_> = batches.into_values().collect();
+    batches.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
+    batches.into_iter().map(|(_, files)| files).collect()
+}
+
+/// Where a cast exports to, relative to the export root.
+fn export_folder(file: &Path, dir: &Path) -> PathBuf {
+    let rel = file.strip_prefix(dir).unwrap_or(file).parent().unwrap_or(Path::new(""));
+    rel.join(export::sanitize_filename(cast_name(file)))
+}
+
+fn cast_name(file: &Path) -> &str {
+    file.file_stem().and_then(|s| s.to_str()).unwrap_or("export")
 }
 
 enum ExportOutcome {
@@ -442,10 +472,7 @@ fn export_one(file: &Path, dir: &Path, export_root: &Path, lasm: bool) -> Export
         .parent()
         .unwrap_or(Path::new(""));
     let out_dir = export_root.join(rel);
-    let name = file
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("export");
+    let name = cast_name(file);
     if let Err(e) = export::export_project(&root, &out_dir, name, lasm) {
         return ExportOutcome::Failed(e.to_string());
     }
@@ -470,4 +497,26 @@ fn collect_director_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Box<
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn casts_sharing_an_output_folder_stay_together_in_order() {
+        let dir = std::env::temp_dir().join(format!("sparkd-batches-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut files = Vec::new();
+        for (name, size) in [("a b.cct", 1), ("a_b.dcr", 1), ("big.cct", 9), ("small.cct", 3)] {
+            std::fs::write(dir.join(name), vec![0; size]).unwrap();
+            files.push(dir.join(name));
+        }
+        let names: Vec<Vec<String>> = plan_batches(files, &dir)
+            .iter()
+            .map(|b| b.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect())
+            .collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(names, [vec!["big.cct"], vec!["small.cct"], vec!["a b.cct", "a_b.dcr"]]);
+    }
 }

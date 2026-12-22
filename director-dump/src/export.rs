@@ -19,8 +19,11 @@
 //! digits, so they match LibreShockwave exports exactly
 //! (e.g. `0001_bitmap_pool_tablep_a_0_0_0.png`).
 
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs;
+use std::io::{self, Read as _, Write as _};
+use std::path::Path;
 
 use director_rifx::Chunk;
 use director_core::{cast, key, clut, bitd, decomp, font, lingo, lscr, stxt, sound};
@@ -39,10 +42,143 @@ pub fn export_project(
     write_movie_txt(root, &base)?;
     write_casts_txt(root, &base, name)?;
     write_linked_casts_txt(root, &base)?;
-    export_cast_members(root, &base, lasm)?;
-    export_movie_fonts(root, &base)?;
+    let index = FileIndex::new(root);
+    export_cast_members(&index, &base, lasm)?;
+    export_movie_fonts(&index, &base)?;
 
     Ok(())
+}
+
+type Colors = Vec<(u8, u8, u8)>;
+
+/// Everything about one file that several members need, read once. Looking a
+/// chunk up in `root.children` or re-reading the member table per member made
+/// the big casts quadratic.
+struct FileIndex<'a> {
+    root: &'a Chunk,
+    by_id: HashMap<u32, &'a Chunk>,
+    /// Readable CASt members in chunk order: resource id (or ordinal) + member.
+    members: Vec<(u32, cast::CastMember)>,
+    /// KEY* links in file order.
+    links: Vec<key::KeyEntry>,
+    clut_by_id: HashMap<u32, Colors>,
+    /// Every CLUT in file order, for the unlinked-palette scorer.
+    palettes: Vec<Colors>,
+    member_clut: HashMap<u32, u32>,
+    /// Cast member number -> CASt resource id (see build_member_number_map).
+    member_num_map: HashMap<u32, u32>,
+    /// CASt resource ids of the palette members, in cast order.
+    palette_member_res: Vec<u32>,
+    director_version: u16,
+}
+
+impl<'a> FileIndex<'a> {
+    fn new(root: &'a Chunk) -> Self {
+        let mut by_id = HashMap::new();
+        for c in &root.children {
+            if let Some(id) = c.source_id {
+                by_id.entry(id).or_insert(c);
+            }
+        }
+        let members: Vec<_> = root
+            .children_by(b"CASt")
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| Some((c.source_id.unwrap_or(i as u32), cast::read_cast_member(c).ok()?)))
+            .collect();
+        let links: Vec<_> = root
+            .children_by(b"KEY*")
+            .into_iter()
+            .filter_map(|c| key::read_key(c).ok())
+            .flat_map(|table| table.entries)
+            .collect();
+        let mut clut_by_id = HashMap::new();
+        let mut palettes = Vec::new();
+        for c in root.children_by(b"CLUT") {
+            if let Ok(p) = clut::read_clut(c) {
+                if let Some(id) = c.source_id {
+                    clut_by_id.insert(id, p.colors.clone());
+                }
+                palettes.push(p.colors);
+            }
+        }
+        let palette_member_res = members
+            .iter()
+            .filter(|(_, cm)| cm.member_type == cast::CastMemberType::Palette)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut index = FileIndex {
+            root,
+            by_id,
+            members,
+            links,
+            clut_by_id,
+            palettes,
+            member_clut: HashMap::new(),
+            member_num_map: build_member_number_map(root),
+            palette_member_res,
+            director_version: director_version_of(root),
+        };
+        index.member_clut = index.children_tagged(b"CLUT");
+        index
+    }
+
+    /// Member resource id -> its KEY* child of the given type.
+    fn children_tagged(&self, tag: &[u8; 4]) -> HashMap<u32, u32> {
+        self.links.iter().filter(|e| &e.child_tag == tag).map(|e| (e.parent_index, e.child_index)).collect()
+    }
+
+    fn chunk(&self, id: u32) -> Option<&'a Chunk> {
+        self.by_id.get(&id).copied()
+    }
+
+    /// The colors a stored clutId names, if this file has them.
+    fn palette_for(&self, clut_id: i16) -> Option<&[(u8, u8, u8)]> {
+        resolve_exact_colors(
+            clut_id,
+            &self.member_num_map,
+            &self.member_clut,
+            &self.clut_by_id,
+            &self.palette_member_res,
+        )
+    }
+}
+
+/// Write `dir/name` with as little file system work as possible; on a full
+/// export that work outweighs all the decoding.
+/// - `dir` is created only when it turns out to be missing.
+/// - A file that already holds these bytes is left alone, which makes exporting
+///   over an earlier export much cheaper than rewriting it.
+fn write_file(dir: &Path, name: &str, data: impl AsRef<[u8]>) -> io::Result<()> {
+    let path = dir.join(name);
+    let data = data.as_ref();
+    let create = || fs::File::create_new(&path)?.write_all(data);
+    match create() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+            create()
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if holds(&path, data) { Ok(()) } else { fs::write(&path, data) }
+        }
+        done => done,
+    }
+}
+
+/// Whether the file at `path` consists of exactly these bytes.
+fn holds(path: &Path, data: &[u8]) -> bool {
+    let Ok(file) = fs::File::open(path) else { return false };
+    // One spare byte, so that a longer file is noticed.
+    let mut found = Vec::with_capacity(data.len() + 1);
+    file.take(data.len() as u64 + 1).read_to_end(&mut found).is_ok() && found == data
+}
+
+/// The D5+ specific data of a member: the `cast_data_size` bytes after its info
+/// block, or what is left of them in a truncated chunk.
+fn specific_data(cm: &cast::CastMember) -> &[u8] {
+    let start = 12 + cm.cast_info_size as usize;
+    let end = (start + cm.cast_data_size as usize).min(cm.raw_data.len());
+    cm.raw_data.get(start..end).unwrap_or(&[])
 }
 
 /// Effective row pitch for a bitmap (stored pitch, else minimum padded to even).
@@ -127,46 +263,34 @@ fn closest_mac_like(
 /// missing palette). Returns clutId -> (palette index in `palettes`, covered,
 /// total) when adopted, else clutId -> None (keep SystemMac).
 fn resolve_unlinked_defaults(
-    root: &Chunk,
-    member_bitd: &std::collections::HashMap<u32, u32>,
-    palettes: &[Vec<(u8, u8, u8)>],
+    index: &FileIndex,
+    member_bitd: &HashMap<u32, u32>,
     mac_colors: &[(u8, u8, u8)],
-) -> std::collections::HashMap<i16, Option<(usize, i64, i64)>> {
-    use std::collections::{HashMap, HashSet};
-
+) -> HashMap<i16, Option<(usize, i64, i64)>> {
     let mut counts_by_clut: HashMap<i16, [i64; 256]> = HashMap::new();
     let mut totals_by_clut: HashMap<i16, i64> = HashMap::new();
-    let mut clut_ids: HashSet<i16> = HashSet::new();
+    // Whether the file itself holds the palette: those ids never reach the
+    // scorer, so their (often huge) bitmaps need no decoding here.
+    let mut linked: HashMap<i16, bool> = HashMap::new();
 
-    for (i, cast_chunk) in root.children_by(b"CASt").iter().enumerate() {
-        let member_id = cast_chunk.source_id.unwrap_or(i as u32);
-        let Ok(cm) = cast::read_cast_member(cast_chunk) else { continue };
+    for (member_id, cm) in &index.members {
         if cm.member_type != cast::CastMemberType::Bitmap && cm.member_type != cast::CastMemberType::Picture {
             continue;
         }
         if !(cm.cast_info_size > 0 && cm.cast_data_size > 0 && cm.raw_data.len() >= 12) {
             continue;
         }
-        let info_start = 12 + cm.cast_info_size as usize;
-        let sd_len = cm.cast_data_size as usize;
-        let sd = if info_start + sd_len <= cm.raw_data.len() {
-            &cm.raw_data[info_start..info_start + sd_len]
-        } else if info_start <= cm.raw_data.len() {
-            &cm.raw_data[info_start..]
-        } else {
-            &[]
-        };
-        let info = bitd::parse_d7_bitmap_info(sd);
+        let info = bitd::parse_d7_bitmap_info(specific_data(cm));
         if info.width == 0 || info.height == 0 || info.palette_id <= 0 {
             continue;
         }
         if !matches!(info.bits_per_pixel, 1 | 2 | 4 | 8) {
             continue;
         }
-        let Some(bitd_id) = member_bitd.get(&member_id) else { continue };
-        let Some(bc) = root.children.iter().find(|c| c.source_id == Some(*bitd_id)) else {
+        if *linked.entry(info.palette_id).or_insert_with(|| index.palette_for(info.palette_id).is_some()) {
             continue;
-        };
+        }
+        let Some(bc) = member_bitd.get(member_id).and_then(|id| index.chunk(*id)) else { continue };
         let pitch = pitch_for(&info);
         let Ok(indices) = bitd::decompress_rle(
             bc.data(),
@@ -183,16 +307,12 @@ fn resolve_unlinked_defaults(
         }
         *totals_by_clut.entry(info.palette_id).or_insert(0) +=
             (info.width as u32 * info.height as u32) as i64;
-        clut_ids.insert(info.palette_id);
     }
 
-    let mut out = HashMap::new();
-    for cid in clut_ids {
-        let counts = counts_by_clut.get(&cid).unwrap();
-        let total = *totals_by_clut.get(&cid).unwrap();
-        out.insert(cid, closest_mac_like(counts, total, palettes, mac_colors));
-    }
-    out
+    counts_by_clut
+        .iter()
+        .map(|(id, counts)| (*id, closest_mac_like(counts, totals_by_clut[id], &index.palettes, mac_colors)))
+        .collect()
 }
 
 /// Resolve a palette through the KEY* chain. The raw CLUT colors are kept
@@ -202,12 +322,12 @@ fn resolve_unlinked_defaults(
 /// black entries at 246-254 with SystemMac greys on the theory they're
 /// unwritten — is a heuristic this project does NOT follow; it turned the
 /// window border grey.)
-fn resolve_from_key(
+fn resolve_from_key<'a>(
     res: u32,
-    member_clut: &std::collections::HashMap<u32, u32>,
-    clut_by_id: &std::collections::HashMap<u32, Vec<(u8, u8, u8)>>,
-) -> Option<Vec<(u8, u8, u8)>> {
-    member_clut.get(&res).and_then(|c| clut_by_id.get(c)).cloned()
+    member_clut: &HashMap<u32, u32>,
+    clut_by_id: &'a HashMap<u32, Colors>,
+) -> Option<&'a [(u8, u8, u8)]> {
+    member_clut.get(&res).and_then(|c| clut_by_id.get(c)).map(Vec::as_slice)
 }
 
 /// LibreShockwave PaletteResolver::resolveExact(paletteId) for a stored
@@ -217,13 +337,13 @@ fn resolve_from_key(
 /// child) -> CLUT chunk with resource id == paletteId or paletteId+1 ->
 /// palette member at index paletteId (its KEY* CLUT child). Colors are raw
 /// CLUT values (no tail fill — see resolve_from_key).
-fn resolve_exact_colors(
+fn resolve_exact_colors<'a>(
     clut_id: i16,
-    member_num_map: &std::collections::HashMap<u32, u32>,
-    member_clut: &std::collections::HashMap<u32, u32>,
-    clut_by_id: &std::collections::HashMap<u32, Vec<(u8, u8, u8)>>,
+    member_num_map: &HashMap<u32, u32>,
+    member_clut: &HashMap<u32, u32>,
+    clut_by_id: &'a HashMap<u32, Colors>,
     palette_member_res: &[u32],
-) -> Option<Vec<(u8, u8, u8)>> {
+) -> Option<&'a [(u8, u8, u8)]> {
     if clut_id <= 0 {
         return None;
     }
@@ -264,7 +384,7 @@ fn resolve_exact_colors(
     for id in [palette_id, palette_id + 1] {
         if id > 0 {
             if let Some(colors) = clut_by_id.get(&(id as u32)) {
-                return Some(colors.clone());
+                return Some(colors);
             }
         }
     }
@@ -279,23 +399,8 @@ fn resolve_exact_colors(
     None
 }
 
-/// CASt resource ids of every Palette member, in cast order (LibreShockwave
-/// resolveExact paletteIndex fallback and exportPalette ordering).
-fn palette_member_resources(root: &Chunk) -> Vec<u32> {
-    root.children_by(b"CASt")
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| {
-            cast::read_cast_member(c)
-                .ok()
-                .filter(|cm| cm.member_type == cast::CastMemberType::Palette)
-                .map(|_| c.source_id.unwrap_or(i as u32))
-        })
-        .collect()
-}
-
 /// Sanitize a movie folder name (remove extensions, special chars, control bytes).
-fn sanitize_filename(name: &str) -> String {
+pub fn sanitize_filename(name: &str) -> String {
     let name = name.trim();
     if name.is_empty() { return "export".to_string(); }
     // Remove .cct, .dcr, .rifx extensions
@@ -635,53 +740,28 @@ fn sanitize_member_name(name: &str) -> String {
     out
 }
 
-fn export_cast_members(root: &Chunk, base: &Path, lasm: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let director_version = director_version_of(root);
+fn export_cast_members(index: &FileIndex, base: &Path, lasm: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let root = index.root;
+    let scripts = ScriptIndex::new(index);
 
-    // Collect CLUT chunks keyed by their resource id (for KEY*-linked palettes),
-    // plus the file-order list used by the unlinked-palette scorer.
-    let mut clut_by_id: std::collections::HashMap<u32, Vec<(u8, u8, u8)>> = std::collections::HashMap::new();
-    let mut palettes: Vec<Vec<(u8, u8, u8)>> = Vec::new();
-    for c in root.children_by(b"CLUT") {
-        if let Ok(p) = clut::read_clut(c) {
-            if let Some(id) = c.source_id {
-                clut_by_id.insert(id, p.colors.clone());
-            }
-            palettes.push(p.colors.clone());
-        }
-    }
     // Fallback palette for members whose clutId doesn't resolve (dead positive
     // references in Habbo CCTs). The Mac system palette is the Director default
     // and empirically renders better than the file's first CLUT.
     let default_palette = clut::system_mac_palette().colors;
     let palette: &[(u8, u8, u8)] = &default_palette;
 
-    // KEY* links each cast member (parent) to its child resources. Build
-    // member id -> child resource id maps per child type. child_tag is
+    // KEY* links each cast member (parent) to its child resources. child_tag is
     // canonical FourCC (key.rs normalizes the stored spelling).
-    let mut member_bitd: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-    let mut member_clut: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-    let mut member_stxt: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-    let mut member_snd: std::collections::HashMap<u32, (u32, [u8; 4])> = std::collections::HashMap::new();
-    let mut member_xmed: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-    let mut member_scvw: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-    for key_chunk in root.children_by(b"KEY*") {
-        if let Ok(kt) = key::read_key(key_chunk) {
-            for e in &kt.entries {
-                match &e.child_tag {
-                    b"BITD" => { member_bitd.insert(e.parent_index, e.child_index); }
-                    b"CLUT" => { member_clut.insert(e.parent_index, e.child_index); }
-                    b"STXT" => { member_stxt.insert(e.parent_index, e.child_index); }
-                    b"SND " | b"snd " | b"ediM" => {
-                        member_snd.insert(e.parent_index, (e.child_index, e.child_tag));
-                    }
-                    b"XMED" => { member_xmed.insert(e.parent_index, e.child_index); }
-                    b"SCVW" => { member_scvw.insert(e.parent_index, e.child_index); }
-                    _ => {}
-                }
-            }
-        }
-    }
+    let member_bitd = index.children_tagged(b"BITD");
+    let member_stxt = index.children_tagged(b"STXT");
+    let member_xmed = index.children_tagged(b"XMED");
+    let member_scvw = index.children_tagged(b"SCVW");
+    let member_snd: HashMap<u32, u32> = index
+        .links
+        .iter()
+        .filter(|e| matches!(&e.child_tag, b"SND " | b"snd " | b"ediM"))
+        .map(|e| (e.parent_index, e.child_index))
+        .collect();
 
     // The %04d prefix is the REAL Lingo member number (the CAS*-derived
     // number, minMember + CAS* index), NOT the 1-based CASt chunk position.
@@ -694,11 +774,11 @@ fn export_cast_members(root: &Chunk, base: &Path, lasm: bool) -> Result<(), Box<
     // (vesi2 -> vesimask2) lost its mask adjacency in earlier exports.
     // Verified against the original ccts: pool vesi1=84 -> vesimask1=85,
     // vesi2=89 -> vesimask2=90, terrace dew_vesi1=33 -> dew_vesimask1=34.
-    let member_num_map = build_member_number_map(root);
     // Inverse: CASt resource id -> real member number (the CAS* map is
     // member number -> resource id). Members with no CAS* entry (unnapped
     // chunks) fall back to the chunk-position ordinal below.
-    let member_num_of: std::collections::HashMap<u32, u32> = member_num_map
+    let member_num_of: HashMap<u32, u32> = index
+        .member_num_map
         .iter()
         .map(|(num, res)| (*res, *num))
         .collect();
@@ -706,12 +786,12 @@ fn export_cast_members(root: &Chunk, base: &Path, lasm: bool) -> Result<(), Box<
     // Palette members whose clutId fails the KEY* chain get the LibreShockwave
     // unlinked-mac-like resolution: aggregate index usage across every member
     // with that clutId and pick the file CLUT best covering it.
-    let unlinked_defaults = resolve_unlinked_defaults(root, &member_bitd, &palettes, &default_palette);
+    let unlinked_defaults = resolve_unlinked_defaults(index, &member_bitd, palette);
 
     // Text members whose STXT child isn't in KEY* fall back to the STXT chunk
     // at the same ordinal among text members (Habbo CCT pattern), then to the
     // first STXT chunk.
-    let stxt_chunks = root.children_by(b"STXT").to_vec();
+    let stxt_chunks = root.children_by(b"STXT");
     let mut text_member_index = 0usize;
 
     // Shared CCTs physically contain chunks from OTHER casts (e.g.
@@ -724,7 +804,7 @@ fn export_cast_members(root: &Chunk, base: &Path, lasm: bool) -> Result<(), Box<
     // 8 and the window glass lost its matte: white instead of sky). Give
     // foreign chunks numbers past the end of the CAS* range so every member
     // exports and no two share a number.
-    let mut used_numbers: std::collections::HashSet<u32> = member_num_of.values().copied().collect();
+    let mut used_numbers: HashSet<u32> = member_num_of.values().copied().collect();
     let mut next_free = used_numbers.iter().copied().max().unwrap_or(0) + 1;
     let mut assign_next_free = move || {
         while used_numbers.contains(&next_free) {
@@ -736,9 +816,8 @@ fn export_cast_members(root: &Chunk, base: &Path, lasm: bool) -> Result<(), Box<
         n
     };
 
-    for (i, cast_chunk) in root.children_by(b"CASt").iter().enumerate() {
-        let member_id = cast_chunk.source_id.unwrap_or(i as u32);
-        let Ok(cm) = cast::read_cast_member(cast_chunk) else { continue };
+    for (member_id, cm) in &index.members {
+        let member_id = *member_id;
         // The export prefix is the real Lingo member number when the CAS*
         // map knows this member; a unique free number for foreign chunks.
         let member_number = member_num_of
@@ -773,21 +852,20 @@ fn export_cast_members(root: &Chunk, base: &Path, lasm: bool) -> Result<(), Box<
 
         let result = match cm.member_type {
             cast::CastMemberType::Bitmap | cast::CastMemberType::Picture => export_bitmap(
-                &cm, root, member_bitd.get(&member_id).copied(), member_id,
-                &dir, &base_name, &member_clut, &clut_by_id, &member_num_map,
-                palette, &unlinked_defaults, &palettes, director_version,
+                cm, index, member_bitd.get(&member_id).copied(), member_num_of.contains_key(&member_id),
+                &dir, &base_name, palette, &unlinked_defaults,
             ),
-            cast::CastMemberType::Script => export_script(root, &cm, &dir, &base_name, lasm),
+            cast::CastMemberType::Script => export_script(index, &scripts, cm, &dir, &base_name, lasm),
             cast::CastMemberType::Text | cast::CastMemberType::Button => {
                 let stxt = member_stxt
                     .get(&member_id)
-                    .and_then(|res| root.children.iter().find(|c| c.is(b"STXT") && c.source_id == Some(*res)))
+                    .and_then(|res| index.chunk(*res).filter(|c| c.is(b"STXT")))
                     .or_else(|| stxt_chunks.get(text_member_index).copied());
                 let r = export_text(stxt, &dir, &base_name);
                 text_member_index += 1;
                 r
             }
-            cast::CastMemberType::Sound => export_sound(root, &cm, &dir, &base_name, &member_snd, member_id),
+            cast::CastMemberType::Sound => export_sound(index, member_snd.get(&member_id).copied(), &dir, &base_name),
             cast::CastMemberType::Palette => {
                 // The palette member's OWN CLUT child (KEY* parent = this
                 // member's CASt resource). This was previously resolved as
@@ -801,19 +879,17 @@ fn export_cast_members(root: &Chunk, base: &Path, lasm: bool) -> Result<(), Box<
                 // table ended up under "topwindows"). Resolve by the member's
                 // REAL number so each .pal carries its own table.
                 // Raw CLUT values (no tail fill — see resolve_from_key).
-                let colors = member_num_map
+                let colors = index
+                    .member_num_map
                     .get(&member_number)
-                    .and_then(|res| member_clut.get(res))
-                    .and_then(|clut| clut_by_id.get(clut))
-                    .cloned()
-                    .or_else(|| member_clut.get(&member_id).and_then(|c| clut_by_id.get(c)).cloned());
-                let r = export_palette(&dir, &base_name, colors.as_ref());
-                r
+                    .and_then(|res| resolve_from_key(*res, &index.member_clut, &index.clut_by_id))
+                    .or_else(|| resolve_from_key(member_id, &index.member_clut, &index.clut_by_id));
+                export_palette(&dir, &base_name, colors)
             }
-            cast::CastMemberType::Font => export_font(root, &cm, &dir, &base_name, &member_xmed, member_id),
-            cast::CastMemberType::Shape => export_shape(&cm, &dir, &base_name),
+            cast::CastMemberType::Font => export_font(index, cm, &dir, &base_name, member_xmed.get(&member_id).copied()),
+            cast::CastMemberType::Shape => export_shape(cm, &dir, &base_name),
             cast::CastMemberType::FilmLoop => {
-                export_filmloop(root, &cm, &dir, &base_name, member_scvw.get(&member_id).copied())
+                export_filmloop(index, cm, &dir, &base_name, member_scvw.get(&member_id).copied())
             }
             _ => Ok(()),
         };
@@ -834,46 +910,19 @@ fn export_cast_members(root: &Chunk, base: &Path, lasm: bool) -> Result<(), Box<
 /// a CLUT linked via KEY*, or the fallback CLUT — plus how the render looks
 /// (distinct colors / % black) so palette bugs are visible at a glance.
 pub fn report_palettes(root: &Chunk) {
-    let director_version = director_version_of(root);
-    // CLUT resources by resource id.
-    let mut clut_by_id: std::collections::HashMap<u32, Vec<(u8, u8, u8)>> = std::collections::HashMap::new();
-    let mut palettes: Vec<Vec<(u8, u8, u8)>> = Vec::new();
-    for c in root.children_by(b"CLUT") {
-        if let Ok(p) = clut::read_clut(c) {
-            if let Some(id) = c.source_id {
-                clut_by_id.insert(id, p.colors.clone());
-            }
-            palettes.push(p.colors.clone());
-        }
-    }
+    let index = FileIndex::new(root);
+    let director_version = index.director_version;
     // SystemMac is the fallback for unresolvable clutIds (see export_bitmap).
     let builtin_mac_colors = clut::system_mac_palette().colors;
 
-    // member -> BITD resource, member -> CLUT resource (via KEY*)
-    let mut member_bitd: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-    let mut member_clut: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-    for key_chunk in root.children_by(b"KEY*") {
-        if let Ok(kt) = key::read_key(key_chunk) {
-            for e in &kt.entries {
-                if &e.child_tag == b"BITD" {
-                    member_bitd.insert(e.parent_index, e.child_index);
-                } else if &e.child_tag == b"CLUT" {
-                    member_clut.insert(e.parent_index, e.child_index);
-                }
-            }
-        }
-    }
-
-    let member_num_map = build_member_number_map(root);
-
-    let unlinked_defaults = resolve_unlinked_defaults(root, &member_bitd, &palettes, &builtin_mac_colors);
+    let member_bitd = index.children_tagged(b"BITD");
+    let unlinked_defaults = resolve_unlinked_defaults(&index, &member_bitd, &builtin_mac_colors);
 
     let mut fallback_count = 0usize;
     let mut fallback_members = Vec::new();
     println!("=== Palette Resolution ===");
-    for (i, cast_chunk) in root.children_by(b"CASt").iter().enumerate() {
-        let member_id = cast_chunk.source_id.unwrap_or(i as u32);
-        let Ok(cm) = cast::read_cast_member(cast_chunk) else { continue };
+    for (member_id, cm) in &index.members {
+        let member_id = *member_id;
         if cm.member_type != cast::CastMemberType::Bitmap {
             continue;
         }
@@ -881,16 +930,7 @@ pub fn report_palettes(root: &Chunk) {
         if !is_d5 {
             continue;
         }
-        let info_start = 12 + cm.cast_info_size as usize;
-        let sd_len = cm.cast_data_size as usize;
-        let sd = if info_start + sd_len <= cm.raw_data.len() {
-            &cm.raw_data[info_start..info_start + sd_len]
-        } else if info_start <= cm.raw_data.len() {
-            &cm.raw_data[info_start..]
-        } else {
-            &[]
-        };
-        let info = bitd::parse_d7_bitmap_info(sd);
+        let info = bitd::parse_d7_bitmap_info(specific_data(cm));
         if info.width == 0 || info.height == 0 {
             continue;
         }
@@ -900,8 +940,6 @@ pub fn report_palettes(root: &Chunk) {
         let builtin = clut::builtin_palette_for_clut_id(info.palette_id);
         let chosen; // assigned in every branch before use
         let mut used_fallback = false;
-        let mut owned_colors: Option<Vec<(u8, u8, u8)>> = None;
-        let palette_members = palette_member_resources(root);
         // LibreShockwave BitmapInfo::parse reads a stored clutId ONLY when the
         // pitch flag (0x8000) is set (paletteId = stored - 1). No-flag 1-bit
         // mask members leave paletteId at its initializer 0, so they resolve
@@ -911,27 +949,19 @@ pub fn report_palettes(root: &Chunk) {
             // Full LibreShockwave resolveExact chain: member number -> chunk id
             // -> CLUT res id -> palette member index (raw CLUT colors),
             // then the unlinked-mac-like aggregation, then SystemMac.
-            let owned = resolve_exact_colors(
-                clut_key,
-                &member_num_map,
-                &member_clut,
-                &clut_by_id,
-                palette_members.as_slice(),
-            );
-            if let Some(colors) = owned {
+            if let Some(colors) = index.palette_for(clut_key) {
                 chosen = if info.has_palette {
                     format!("resolveExact (paletteId {})", info.palette_id)
                 } else {
                     "resolveExact (paletteId 0, 1-bit mask -> palette member index 0)".to_string()
                 };
-                owned_colors = Some(colors);
-                owned_colors.as_deref()
+                Some(colors)
             } else if let Some(Some((ci, covered, total))) = unlinked_defaults.get(&clut_key) {
                 chosen = format!(
                     "UNLINKED-CLUT[{}] covered {covered}/{total} (paletteId {} unresolvable)",
                     ci, clut_key
                 );
-                palettes.get(*ci).map(|p| p.as_slice())
+                index.palettes.get(*ci).map(|p| p.as_slice())
             } else {
                 used_fallback = true;
                 chosen = format!("FALLBACK SystemMac (paletteId {} unresolvable)", clut_key);
@@ -964,7 +994,7 @@ pub fn report_palettes(root: &Chunk) {
         // Decode and measure.
         let bitd_chunk = member_bitd
             .get(&member_id)
-            .and_then(|id| root.children.iter().find(|c| c.source_id == Some(*id)));
+            .and_then(|id| index.chunk(*id));
         let (black_frac, distinct) = if let Some(bc) = bitd_chunk {
             let pitch = pitch_for(&info);
             match bitd::decode_to_rgba(
@@ -974,6 +1004,7 @@ pub fn report_palettes(root: &Chunk) {
                 info.bits_per_pixel,
                 pitch,
                 colors,
+                if clut_key > 0 && !used_fallback { bitd::IndexScale::Raw } else { bitd::IndexScale::System },
                 director_version,
             ) {
                 Ok(rgba) => {
@@ -1021,7 +1052,7 @@ pub fn report_palettes(root: &Chunk) {
             if let Some(bc) = bitd_chunk {
                 let pitch = pitch_for(&info);
                 let mut per_clut = String::new();
-                for (ci, colors) in palettes.iter().enumerate() {
+                for (ci, colors) in index.palettes.iter().enumerate() {
                     if let Ok(rgba) = bitd::decode_to_rgba(
                         bc.data(),
                         info.width as usize,
@@ -1029,6 +1060,7 @@ pub fn report_palettes(root: &Chunk) {
                         info.bits_per_pixel,
                         pitch,
                         colors,
+                        bitd::IndexScale::Raw,
                         director_version,
                     ) {
                         let mut black = 0u32;
@@ -1056,6 +1088,7 @@ pub fn report_palettes(root: &Chunk) {
                     info.bits_per_pixel,
                     pitch,
                     &mac.colors,
+                    bitd::IndexScale::System,
                     director_version,
                 ) {
                     let mut black = 0u32;
@@ -1152,65 +1185,50 @@ fn find_d3_pixel_data_offset(data: &[u8]) -> Option<usize> {
 
 /// JASC-PAL palette text (LibreShockwave paletteExportText).
 fn jasc_pal(colors: &[(u8, u8, u8)]) -> String {
-    let mut out = format!("JASC-PAL\n0100\n{}\n", colors.len());
+    let mut out = String::with_capacity(24 + colors.len() * 12);
+    let _ = write!(out, "JASC-PAL\n0100\n{}\n", colors.len());
     for (r, g, b) in colors {
-        out.push_str(&format!("{r} {g} {b}\n"));
+        let _ = writeln!(out, "{r} {g} {b}");
     }
     out
 }
 
 fn export_bitmap(
     cm: &cast::CastMember,
-    root: &Chunk,
+    index: &FileIndex,
     bitd_id: Option<u32>,
-    _member_id: u32,
+    listed: bool,
     dir: &Path,
     base_name: &str,
-    member_clut: &std::collections::HashMap<u32, u32>,
-    clut_by_id: &std::collections::HashMap<u32, Vec<(u8, u8, u8)>>,
-    member_num_map: &std::collections::HashMap<u32, u32>,
     fallback_palette: &[(u8, u8, u8)],
-    unlinked_defaults: &std::collections::HashMap<i16, Option<(usize, i64, i64)>>,
-    palettes: &[Vec<(u8, u8, u8)>],
-    director_version: u16,
+    unlinked_defaults: &HashMap<i16, Option<(usize, i64, i64)>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let is_d5 = cm.cast_info_size > 0 && cm.cast_data_size > 0 && cm.raw_data.len() >= 12;
 
-    let (width, height, bpp, pitch, pixel_data, info): (usize, usize, u8, usize, Vec<u8>, bitd::BitmapInfo) =
+    let (width, height, bpp, pitch, pixel_data, info): (usize, usize, u8, usize, &[u8], bitd::BitmapInfo) =
         if is_d5 {
             // D5+ (incl. D7 Habbo CCTs): the trailing `dataLen` bytes of the CASt
             // member hold the bitmap info; the pixels live in the BITD resource
             // linked through KEY*.
-            let info_start = 12 + cm.cast_info_size as usize;
-            let sd_len = cm.cast_data_size as usize;
-            let sd = if info_start + sd_len <= cm.raw_data.len() {
-                &cm.raw_data[info_start..info_start + sd_len]
-            } else if info_start <= cm.raw_data.len() {
-                &cm.raw_data[info_start..]
-            } else {
-                &[]
+            let info = bitd::parse_d7_bitmap_info(specific_data(cm));
+            let bitd_chunk = bitd_id.and_then(|id| index.chunk(id));
+            let (Some(bitd_chunk), true) = (bitd_chunk, info.width > 0 && info.height > 0) else {
+                // No pixels. A member of this cast is still content: movies look
+                // it up by name and draw nothing. Foreign chunks are not.
+                if listed {
+                    write_blank_bitmap(&info, dir, base_name)?;
+                }
+                return Ok(());
             };
-            let info = bitd::parse_d7_bitmap_info(sd);
-            if info.width == 0 || info.height == 0 {
-                return Ok(()); // no bitmap here
-            }
             let w = info.width as usize;
             let h = info.height as usize;
             let bpp = info.bits_per_pixel;
-            let pitch = if info.pitch > 0 { info.pitch as usize } else {
-                let min_pitch = (w * bpp as usize + 7) / 8;
-                if min_pitch % 2 == 1 { min_pitch + 1 } else { min_pitch }
-            };
-            let bitd_chunk = bitd_id
-                .and_then(|id| root.children.iter().find(|c| c.source_id == Some(id)));
-            let Some(bitd_chunk) = bitd_chunk else {
-                return Ok(()); // no BITD resource for this member
-            };
-            (w, h, bpp, pitch, bitd_chunk.data().to_vec(), info)
+            let pitch = pitch_for(&info);
+            (w, h, bpp, pitch, bitd_chunk.data(), info)
         } else {
             // D3 fallback: dimensions from the D3 header, pixels inline after
             // the child resource entries.
-            let endian = root.endian;
+            let endian = index.root.endian;
             let (w, h) = match cast::CastMemberType::parse_d3_bitmap_dims(&cm.raw_data, endian) {
                 Some((w, h)) => (w as usize, h as usize),
                 None => return Ok(()),
@@ -1218,15 +1236,9 @@ fn export_bitmap(
             let bpp = 8u8;
             let pitch = (w * bpp as usize + 7) / 8;
             let pitch = if pitch % 2 == 1 { pitch + 1 } else { pitch };
-            let data = if let Some(offset) = find_d3_pixel_data_offset(&cm.raw_data) {
-                let remaining = cm.raw_data.len() - offset;
-                if remaining > 50 {
-                    cm.raw_data[offset..].to_vec()
-                } else {
-                    cm.raw_data.clone()
-                }
-            } else {
-                cm.raw_data.clone()
+            let data = match find_d3_pixel_data_offset(&cm.raw_data) {
+                Some(offset) if cm.raw_data.len() - offset > 50 => &cm.raw_data[offset..],
+                _ => &cm.raw_data[..],
             };
             (w, h, bpp, pitch, data, bitd::BitmapInfo::default())
         };
@@ -1240,8 +1252,7 @@ fn export_bitmap(
     // palette member's CLUT child (KEY* -> CLUT resource) -> 256 colors.
     //   clutId <= 0 → built-in system palette (stored id - 1:
     //                 0→SystemMac, -2→Grayscale, -101→SystemWinD5, ...)
-    let builtin = clut::builtin_palette_for_clut_id(info.palette_id);
-    let mut owned_palette: Option<Vec<(u8, u8, u8)>> = None;
+    let builtin;
     // LibreShockwave BitmapInfo::parse reads a stored clutId ONLY when the
     // pitch flag (0x8000) is set (paletteId = stored - 1). No-flag 1-bit
     // mask members leave paletteId at its initializer 0, so they resolve via
@@ -1252,62 +1263,34 @@ fn export_bitmap(
     } else {
         info.palette_id
     };
+    // Palette members are indexed raw; only the built-in tables spread 2/4-bit
+    // values (see IndexScale).
+    let mut scale = bitd::IndexScale::Raw;
     let member_palette: &[(u8, u8, u8)] = if clut_key > 0 {
         // Full LibreShockwave resolveExact chain: member number -> chunk id ->
         // CLUT res id -> palette member index (raw CLUT colors),
         // then the unlinked-mac-like aggregation, then SystemMac.
-        owned_palette = resolve_exact_colors(
-            clut_key,
-            member_num_map,
-            member_clut,
-            clut_by_id,
-            palette_member_resources(root).as_slice(),
-        );
-        if let Some(colors) = owned_palette.as_deref() {
+        if let Some(colors) = index.palette_for(clut_key) {
             colors
         } else if let Some(colors) = unlinked_defaults
             .get(&clut_key)
             .and_then(|opt| *opt)
-            .and_then(|(ci, _, _)| palettes.get(ci))
+            .and_then(|(ci, _, _)| index.palettes.get(ci))
         {
             colors.as_slice()
         } else {
+            scale = bitd::IndexScale::System;
             fallback_palette
         }
     } else {
+        scale = bitd::IndexScale::System;
+        builtin = clut::builtin_palette_for_clut_id(info.palette_id);
         builtin
             .as_ref()
-            .map(|p| p.colors.as_slice())
+            .map(|p: &clut::Palette| p.colors.as_slice())
             .unwrap_or(fallback_palette)
     };
-    let mut rgba = bitd::decode_to_rgba(
-        &pixel_data,
-        width,
-        height,
-        bpp,
-        pitch,
-        member_palette,
-        director_version,
-    )
-    .map_err(|e| format!("decode: {e}"))?;
-
-    // 32-bit bitmaps whose updateFlags clear useAlpha have NO usable alpha
-    // channel — DirPlayer renders them as opaque RGB and keys the background
-    // at RENDER time on the pixel-0,0 color (drawing.rs `32 && !use_alpha` →
-    // matte). The exporter must NOT matte/key; it exports the pure image, and
-    // the runtime does the keying. hh_patch_uk pelle_kyltti1's alpha plane
-    // covers only a stray corner diamond while its RGB planes hold the full
-    // sign — exporting the alpha channel made the sign vanish into a sliver.
-    // Export the RGB planes fully opaque; the runtime's ink-8 matte (pixel-
-    // (0,0) flood) then keys the background like DirPlayer.
-    if bpp == 32 && !info.use_alpha {
-        for px in rgba.chunks_mut(4) {
-            px[3] = 255;
-        }
-    }
-
-    fs::create_dir_all(dir)?;
-    let png_path = dir.join(format!("{base_name}.png"));
+    let mut png = Vec::new();
     // 8-bit palette bitmaps are written as INDEXED PNGs (color type 3, PLTE =
     // the member's palette) so the pixel INDICES survive the export. The
     // runtime's `member.paletteRef = member(<pattern palette>)` remap (room
@@ -1318,45 +1301,129 @@ fn export_bitmap(
     // a white/gray checkerboard through floor_fuzzy1). Indexed is also
     // smaller (1 byte/px vs 4). All other bit depths keep the RGBA export.
     if bpp == 8 && !member_palette.is_empty() {
-        let indices = bitd::decompress_rle(&pixel_data, width, height, bpp, pitch)
-            .map_err(|e| format!("index decode: {e}"))?;
+        let indices = bitd::decompress_rle(pixel_data, width, height, bpp, pitch)
+            .map_err(|e| format!("decode: {e}"))?;
         let pal: Vec<u8> = member_palette
             .iter()
             .take(256)
             .flat_map(|(r, g, b)| [*r, *g, *b])
             .collect();
-        let file = std::fs::File::create(&png_path)?;
-        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), width as u32, height as u32);
+        let mut enc = png::Encoder::new(&mut png, width as u32, height as u32);
         enc.set_color(png::ColorType::Indexed);
         enc.set_depth(png::BitDepth::Eight);
         enc.set_palette(pal);
         let mut writer = enc.write_header()?;
         writer.write_image_data(&indices)?;
     } else {
+        let mut rgba = bitd::decode_to_rgba(
+            pixel_data,
+            width,
+            height,
+            bpp,
+            pitch,
+            member_palette,
+            scale,
+            index.director_version,
+        )
+        .map_err(|e| format!("decode: {e}"))?;
+        // 32-bit bitmaps whose updateFlags clear useAlpha have NO usable alpha
+        // channel — DirPlayer renders them as opaque RGB and keys the background
+        // at RENDER time on the pixel-0,0 color (drawing.rs `32 && !use_alpha` →
+        // matte). The exporter must NOT matte/key; it exports the pure image, and
+        // the runtime does the keying. hh_patch_uk pelle_kyltti1's alpha plane
+        // covers only a stray corner diamond while its RGB planes hold the full
+        // sign — exporting the alpha channel made the sign vanish into a sliver.
+        // Export the RGB planes fully opaque; the runtime's ink-8 matte (pixel-
+        // (0,0) flood) then keys the background like DirPlayer.
+        if bpp == 32 && !info.use_alpha {
+            for px in rgba.chunks_mut(4) {
+                px[3] = 255;
+            }
+        }
         let Some(img) = image::RgbaImage::from_raw(width as u32, height as u32, rgba) else {
             return Err("Failed to create RgbaImage from raw pixels".into());
         };
-        img.save(&png_path)?;
+        img.write_to(&mut io::Cursor::new(&mut png), image::ImageFormat::Png)?;
     }
+    write_file(dir, &format!("{base_name}.png"), png)?;
 
     // .pal sidecar (JASC-PAL) — skipped for 32bpp+ (no palette; LibreShockwave
     // exportBitmapPalette rule).
     if bpp < 32 && !member_palette.is_empty() {
-        fs::write(dir.join(format!("{base_name}.pal")), jasc_pal(member_palette))?;
+        write_file(dir, &format!("{base_name}.pal"), jasc_pal(member_palette))?;
     }
-    // .regpoint sidecar
-    let reg = format!("regX={}\nregY={}\n", info.reg_x, info.reg_y);
-    fs::write(dir.join(format!("{base_name}.regpoint")), reg)?;
+    write_regpoint(&info, dir, base_name)
+}
 
+fn write_regpoint(info: &bitd::BitmapInfo, dir: &Path, base_name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let reg = format!("regX={}\nregY={}\n", info.reg_x, info.reg_y);
+    write_file(dir, &format!("{base_name}.regpoint"), reg)?;
     Ok(())
+}
+
+/// A bitmap member that holds no pixels, written fully transparent. PNG has no
+/// 0x0 image, so an empty member becomes a single clear pixel.
+fn write_blank_bitmap(info: &bitd::BitmapInfo, dir: &Path, base_name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mut png = Vec::new();
+    image::RgbaImage::new(info.width.max(1) as u32, info.height.max(1) as u32)
+        .write_to(&mut io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+    write_file(dir, &format!("{base_name}.png"), png)?;
+    write_regpoint(info, dir, base_name)
 }
 
 // ---------------------------------------------------------------------------
 // Script export → decompiled Lingo source (.ls, LibreShockwave header style)
 // ---------------------------------------------------------------------------
 
+/// The file's script tables, read once for all script members.
+struct ScriptIndex {
+    /// None when the file has no script context; Err when it is unreadable.
+    context: Option<Result<lscr::ScriptContext, String>>,
+    /// Lnam name table named by the context, for handler identifiers.
+    names: Option<lscr::ScriptNames>,
+    /// Lscr resource -> type of the script member that owns it through KEY*.
+    type_by_lscr: HashMap<u32, lscr::ScriptType>,
+    /// scriptId -> type of the first script member that stores it.
+    type_by_script_id: HashMap<i32, lscr::ScriptType>,
+}
+
+impl ScriptIndex {
+    fn new(index: &FileIndex) -> Self {
+        let context = index
+            .root
+            .child(b"LctX")
+            .or_else(|| index.root.child(b"Lctx"))
+            .map(|c| lscr::read_script_context(c).map_err(|e| e.to_string()));
+        let names = match &context {
+            Some(Ok(ctx)) if ctx.lnam_section_id > 0 => index
+                .chunk(ctx.lnam_section_id as u32)
+                .filter(|c| c.is(b"Lnam"))
+                .and_then(|c| lscr::read_script_names(c).ok()),
+            _ => None,
+        };
+        let mut type_by_member = HashMap::new();
+        let mut type_by_script_id = HashMap::new();
+        for (id, cm) in &index.members {
+            let Some(script_type) = script_member_type(cm) else { continue };
+            type_by_member.entry(*id).or_insert(script_type);
+            let info = &cm.raw_data[12..(12 + cm.cast_info_size as usize).min(cm.raw_data.len())];
+            if let Some(script_id) = cast::read_member_script_id(info) {
+                type_by_script_id.entry(script_id).or_insert(script_type);
+            }
+        }
+        let mut type_by_lscr = HashMap::new();
+        for link in &index.links {
+            if let Some(script_type) = type_by_member.get(&link.parent_index) {
+                type_by_lscr.entry(link.child_index).or_insert(*script_type);
+            }
+        }
+        ScriptIndex { context, names, type_by_lscr, type_by_script_id }
+    }
+}
+
 fn export_script(
-    root: &Chunk,
+    index: &FileIndex,
+    scripts: &ScriptIndex,
     cm: &cast::CastMember,
     dir: &Path,
     base_name: &str,
@@ -1377,60 +1444,37 @@ fn export_script(
         return Ok(()); // no scriptId → script lives in another cast
     };
 
-    let Some(lctx) = root
-        .children_by(b"LctX")
-        .into_iter()
-        .chain(root.children_by(b"Lctx"))
-        .next()
-    else {
-        return Ok(());
+    let ctx = match &scripts.context {
+        Some(Ok(ctx)) => ctx,
+        Some(Err(e)) => return Err(e.clone().into()),
+        None => return Ok(()),
     };
-    let ctx = lscr::read_script_context(lctx)?;
     let Some(lscr_res) = ctx.script_resource(script_id) else {
         return Ok(()); // scriptId not in LctX → shared/foreign script
     };
-    let Some(lscr_chunk) = root
-        .children
-        .iter()
-        .find(|c| c.is(b"Lscr") && c.source_id == Some(lscr_res))
-    else {
+    let Some(lscr_chunk) = index.chunk(lscr_res).filter(|c| c.is(b"Lscr")) else {
         return Err(format!("Lscr resource {lscr_res} not found in file").into());
     };
-
-    // Optional Lnam name table (named by the LctX) for handler identifiers.
-    let names = (ctx.lnam_section_id > 0).then(|| {
-        root.children
-            .iter()
-            .find(|c| c.is(b"Lnam") && c.source_id == Some(ctx.lnam_section_id as u32))
-            .and_then(|c| lscr::read_script_names(c).ok())
-    }).flatten();
 
     let script = lscr::read_script(lscr_chunk, true)?;
 
     // Director file version (DRCF directorVersion @36). LibreShockwave's
     // DirectorFile::version() = config_->directorVersion(), which drives the
     // decompiler's dot-syntax switch (>= 700) and variable multiplier.
-    let version = root
-        .child(b"DRCF")
-        .map(|d| {
-            let data = d.data();
-            if data.len() >= 38 {
-                u16::from_be_bytes([data[36], data[37]]) as i32
-            } else {
-                0
-            }
-        })
-        .unwrap_or(0);
+    let version = index.director_version as i32;
 
     // `-- Type:` header uses the RESOLVED script type, replicating
     // LibreShockwave ScriptChunk::resolvedScriptType -> DirectorFile::
     // getScriptType: first the KEY* owner cast member of the Lscr chunk, then
     // the LctX scriptId owner member, else the Lscr's own type.
-    let resolved_type = key_owner_script_type(root, lscr_res)
-        .or_else(|| lctx_script_id_owner_type(root, script_id))
+    let resolved_type = scripts
+        .type_by_lscr
+        .get(&lscr_res)
+        .or_else(|| scripts.type_by_script_id.get(&script_id))
+        .copied()
         .unwrap_or(script.script_type);
 
-    let text = decomp::decompile_script(&script, names.as_ref(), version, true);
+    let text = decomp::decompile_script(&script, scripts.names.as_ref(), version, true);
 
     // LibreShockwave exportScript header (CastExporter.cpp):
     // `-- Cast member: <name>` + `-- Type: <display name>` + blank line.
@@ -1439,95 +1483,26 @@ fn export_script(
         "-- Cast member: {member_name}\n-- Type: {}\n\n",
         resolved_type.display_name()
     );
-    fs::create_dir_all(dir)?;
-    fs::write(dir.join(format!("{base_name}.ls")), format!("{header}{text}"))?;
+    write_file(dir, &format!("{base_name}.ls"), format!("{header}{text}"))?;
 
     // --lasm: also write the raw bytecode disassembly (opcode-level) so the
     // decompiled .ls can be verified against the real LSCR instructions.
     if lasm {
-        let dasm = lingo::disassemble_script(&script, names.as_ref());
-        fs::write(
-            dir.join(format!("{base_name}.lasm")),
-            lingo::format_script(&dasm),
+        let dasm = lingo::disassemble_script(&script, scripts.names.as_ref());
+        write_file(dir, &format!("{base_name}.lasm"), lingo::format_script(&dasm),
         )?;
     }
     Ok(())
 }
 
-/// A script member's type code (specificData[0..2], u16 BE —
-/// CastMemberChunk::getScriptType), when it is a D5+ script member.
+/// A D5+ script member's type code (specificData[0..2], u16 BE —
+/// CastMemberChunk::getScriptType).
 fn script_member_type(cm: &cast::CastMember) -> Option<lscr::ScriptType> {
-    if cm.member_type != cast::CastMemberType::Script {
+    if cm.member_type != cast::CastMemberType::Script || cm.cast_info_size == 0 {
         return None;
     }
-    member_script_type(cm)
-}
-
-/// The KEY\* owner cast member of a Lscr resource → its script type code
-/// (DirectorFile::getScriptType keyTable_ path).
-fn key_owner_script_type(root: &Chunk, lscr_res: u32) -> Option<lscr::ScriptType> {
-    for key_chunk in root.children_by(b"KEY*") {
-        let Ok(table) = key::read_key(key_chunk) else { continue };
-        for entry in &table.entries {
-            if entry.child_index != lscr_res {
-                continue;
-            }
-            let cast_chunks = root.children_by(b"CASt");
-            let Some(cas) = cast_chunks.iter().find(|c| c.source_id == Some(entry.parent_index)) else {
-                continue;
-            };
-            let Ok(cm) = cast::read_cast_member(cas) else { continue };
-            if let Some(t) = script_member_type(&cm) {
-                return Some(t);
-            }
-        }
-    }
-    None
-}
-
-/// The LctX scriptId owner member's type code (ScriptLookup::getScriptType:
-/// a script CASt member whose info-block scriptId equals the LctX 1-based
-/// index of the entry pointing at this Lscr).
-fn lctx_script_id_owner_type(root: &Chunk, script_id: i32) -> Option<lscr::ScriptType> {
-    for cas in root.children_by(b"CASt") {
-        let Ok(cm) = cast::read_cast_member(cas) else { continue };
-        if cm.member_type != cast::CastMemberType::Script {
-            continue;
-        }
-        let info = if cm.cast_info_size > 0 {
-            &cm.raw_data[12..(12 + cm.cast_info_size as usize).min(cm.raw_data.len())]
-        } else {
-            continue;
-        };
-        if cast::read_member_script_id(info) == Some(script_id) {
-            if let Some(t) = member_script_type(&cm) {
-                return Some(t);
-            }
-        }
-    }
-    None
-}
-
-/// The cast member's script type code (specificData[0..2], u16 BE), when the
-/// member is a D5+ script member with enough specific data.
-fn member_script_type(cm: &cast::CastMember) -> Option<lscr::ScriptType> {
-    if cm.cast_info_size == 0 {
-        return None;
-    }
-    let sd_start = 12 + cm.cast_info_size as usize;
-    let sd_len = cm.cast_data_size as usize;
-    let sd = if sd_start + sd_len <= cm.raw_data.len() {
-        &cm.raw_data[sd_start..sd_start + sd_len]
-    } else if sd_start <= cm.raw_data.len() {
-        &cm.raw_data[sd_start..]
-    } else {
-        &[]
-    };
-    if sd.len() >= 2 {
-        Some(lscr::ScriptType::from_code(u16::from_be_bytes([sd[0], sd[1]]) as i32))
-    } else {
-        None
-    }
+    let code = specific_data(cm).get(..2)?;
+    Some(lscr::ScriptType::from_code(u16::from_be_bytes([code[0], code[1]]) as i32))
 }
 
 // ---------------------------------------------------------------------------
@@ -1535,16 +1510,14 @@ fn member_script_type(cm: &cast::CastMember) -> Option<lscr::ScriptType> {
 // ---------------------------------------------------------------------------
 
 fn export_sound(
-    root: &Chunk,
-    _cm: &cast::CastMember,
+    index: &FileIndex,
+    snd_id: Option<u32>,
     dir: &Path,
     base_name: &str,
-    member_snd: &std::collections::HashMap<u32, (u32, [u8; 4])>,
-    _member_id: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Prefer the SND/ediM chunk linked through KEY*.
-    if let Some((res, _tag)) = member_snd.get(&_member_id) {
-        if let Some(chunk) = root.children.iter().find(|c| c.source_id == Some(*res)) {
+    if let Some(res) = snd_id {
+        if let Some(chunk) = index.chunk(res) {
             if write_sound_chunk(chunk, dir, base_name).is_ok() {
                 return Ok(());
             }
@@ -1552,7 +1525,7 @@ fn export_sound(
     }
     // Fallback: scan all sound chunks (unlinked members).
     for tag in [b"SND ", b"snd ", b"sndH", b"sndS", b"ediM"].iter() {
-        for chunk in root.children_by(tag) {
+        for chunk in index.root.children_by(tag) {
             if write_sound_chunk(chunk, dir, base_name).is_ok() {
                 return Ok(());
             }
@@ -1575,18 +1548,15 @@ fn write_sound_chunk(chunk: &Chunk, dir: &Path, base_name: &str) -> Result<(), B
     // 0xFF padding) so the runtime gets a standard MP3, byte-identical to the
     // libreshockwave export.
     if data.starts_with(b"FORM") {
-        fs::create_dir_all(dir)?;
-        fs::write(dir.join(format!("{base_name}.aiff")), data)?;
+        write_file(dir, &format!("{base_name}.aiff"), data)?;
         return Ok(());
     }
     if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WAVE" {
-        fs::create_dir_all(dir)?;
-        fs::write(dir.join(format!("{base_name}.wav")), data)?;
+        write_file(dir, &format!("{base_name}.wav"), data)?;
         return Ok(());
     }
     if data.starts_with(b"ID3") || (data.len() > 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0) {
-        fs::create_dir_all(dir)?;
-        fs::write(dir.join(format!("{base_name}.mp3")), data)?;
+        write_file(dir, &format!("{base_name}.mp3"), data)?;
         return Ok(());
     }
     if let Some(sync) = find_mp3_sync(data) {
@@ -1596,15 +1566,13 @@ fn write_sound_chunk(chunk: &Chunk, dir: &Path, base_name: &str) -> Result<(), B
         while end > sync + 4 && data[end - 1] == 0xFF {
             end -= 1;
         }
-        fs::create_dir_all(dir)?;
-        fs::write(dir.join(format!("{base_name}.mp3")), &data[sync..end])?;
+        write_file(dir, &format!("{base_name}.mp3"), &data[sync..end])?;
         return Ok(());
     }
     if chunk.is(b"ediM") {
         // Embedded media that isn't a recognizable container: keep the raw
         // bytes under .bin so no member is lost (the bundler ranks it lowest).
-        fs::create_dir_all(dir)?;
-        fs::write(dir.join(format!("{base_name}.bin")), data)?;
+        write_file(dir, &format!("{base_name}.bin"), data)?;
         return Ok(());
     }
     // Real Mac 'snd ' resource (the sniffs above only fall through for actual
@@ -1615,8 +1583,7 @@ fn write_sound_chunk(chunk: &Chunk, dir: &Path, base_name: &str) -> Result<(), B
             let sample_size = if sd.info.sample_size > 0 { sd.info.sample_size } else { 8 };
             let channels = if sd.info.channels > 0 { sd.info.channels } else { 1 };
             let wav = make_wav(&sd.raw_data, sample_rate, sample_size, channels);
-            fs::create_dir_all(dir)?;
-            fs::write(dir.join(format!("{base_name}.wav")), &wav)?;
+            write_file(dir, &format!("{base_name}.wav"), &wav)?;
             Ok(())
         }
         Err(_) => Err("SND parse failed".into()),
@@ -1690,8 +1657,7 @@ fn export_text(
     if let Ok(s) = stxt::read_stxt(chunk) {
         // LibreShockwave normalizeText: \r -> \n, collapsing \r\n to one \n.
         let text = s.text.replace("\r\n", "\n").replace('\r', "\n");
-        fs::create_dir_all(dir)?;
-        fs::write(dir.join(format!("{base_name}.txt")), text)?;
+        write_file(dir, &format!("{base_name}.txt"), text)?;
     }
     Ok(())
 }
@@ -1703,11 +1669,10 @@ fn export_text(
 fn export_palette(
     dir: &Path,
     base_name: &str,
-    colors: Option<&Vec<(u8, u8, u8)>>,
+    colors: Option<&[(u8, u8, u8)]>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(colors) = colors {
-        fs::create_dir_all(dir)?;
-        fs::write(dir.join(format!("{base_name}.pal")), jasc_pal(colors))?;
+        write_file(dir, &format!("{base_name}.pal"), jasc_pal(colors))?;
     }
     Ok(())
 }
@@ -1718,8 +1683,8 @@ fn export_palette(
 
 /// Find the XMED chunk referenced by a KEY* link and, if it carries a PFR1
 /// payload, parse it and convert it to TTF bytes plus the font's internal name.
-fn try_font_ttf(root: &Chunk, res: u32) -> Option<(Vec<u8>, String)> {
-    let chunk = root.children.iter().find(|c| c.source_id == Some(res))?;
+fn try_font_ttf(index: &FileIndex, res: u32) -> Option<(Vec<u8>, String)> {
+    let chunk = index.chunk(res)?;
     let data = chunk.data();
     if data.len() < 4 || &data[..4] != b"PFR1" {
         return None;
@@ -1732,17 +1697,15 @@ fn try_font_ttf(root: &Chunk, res: u32) -> Option<(Vec<u8>, String)> {
 /// the raw `.bin` when no PFR1 payload is available (LibreShockwave's
 /// exportFont, with the raw .bin preserved as our previous behavior).
 fn export_font(
-    root: &Chunk,
+    index: &FileIndex,
     cm: &cast::CastMember,
     dir: &Path,
     base_name: &str,
-    member_xmed: &std::collections::HashMap<u32, u32>,
-    member_id: u32,
+    xmed_id: Option<u32>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(res) = member_xmed.get(&member_id) {
-        if let Some((ttf, _)) = try_font_ttf(root, *res) {
-            fs::create_dir_all(dir)?;
-            fs::write(dir.join(format!("{base_name}.ttf")), ttf)?;
+    if let Some(res) = xmed_id {
+        if let Some((ttf, _)) = try_font_ttf(index, res) {
+            write_file(dir, &format!("{base_name}.ttf"), ttf)?;
             return Ok(());
         }
     }
@@ -1756,34 +1719,23 @@ fn export_font(
 ///
 /// Verified against LibreShockwave's exported hh_interface: both .ttf files
 /// and fonts.txt are byte-identical.
-fn export_movie_fonts(root: &Chunk, base: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn export_movie_fonts(index: &FileIndex, base: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // KEY* XMED links: member id -> linked media chunk id.
-    let mut member_xmed: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-    for key_chunk in root.children_by(b"KEY*") {
-        if let Ok(kt) = key::read_key(key_chunk) {
-            for e in &kt.entries {
-                if &e.child_tag == b"XMED" {
-                    member_xmed.insert(e.parent_index, e.child_index);
-                }
-            }
-        }
-    }
+    let member_xmed = index.children_tagged(b"XMED");
 
-    let mut exported: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut exported: HashSet<u32> = HashSet::new();
     let mut font_ordinal = 0u32;
-    for (i, cast_chunk) in root.children_by(b"CASt").iter().enumerate() {
-        let member_id = cast_chunk.source_id.unwrap_or(i as u32);
-        let Ok(cm) = cast::read_cast_member(cast_chunk) else { continue };
+    for (member_id, cm) in &index.members {
         if cm.member_type == cast::CastMemberType::Font {
             // Font members are handled by export_font in the member pass.
             continue;
         }
-        let Some(res) = member_xmed.get(&member_id) else { continue };
+        let Some(res) = member_xmed.get(member_id) else { continue };
         // Dedupe by the linked chunk id (KEY* child index == LS chunk id).
         if !exported.insert(*res) {
             continue;
         }
-        let Some((ttf, font_name)) = try_font_ttf(root, *res) else { continue };
+        let Some((ttf, font_name)) = try_font_ttf(index, *res) else { continue };
         let safe_name = sanitize_member_name(&font_name);
         let safe_name = if safe_name.is_empty() {
             format!("font_{res}")
@@ -1792,8 +1744,7 @@ fn export_movie_fonts(root: &Chunk, base: &Path) -> Result<(), Box<dyn std::erro
         };
         font_ordinal += 1;
         let name = format!("{font_ordinal:04}_{safe_name}.ttf");
-        let dir = base.join("fonts");
-        if let Err(e) = fs::create_dir_all(&dir).and_then(|_| fs::write(dir.join(&name), ttf)) {
+        if let Err(e) = write_file(&base.join("fonts"), &name, ttf) {
             // Keep exporting the remaining fonts (LibreShockwave catches per-font).
             eprintln!("  FAIL fonts/{name}: {e}");
         }
@@ -1801,7 +1752,7 @@ fn export_movie_fonts(root: &Chunk, base: &Path) -> Result<(), Box<dyn std::erro
 
     // fonts.txt manifest from Fmap chunks.
     let mut manifest = String::new();
-    for fmap in root.children_by(b"Fmap") {
+    for fmap in index.root.children_by(b"Fmap") {
         for entry in font::parse_fmap(fmap.data()) {
             manifest.push_str(&format!("{}\t{}\t{}\n", entry.font_id, entry.platform, entry.font_name));
         }
@@ -1837,12 +1788,10 @@ fn export_shape(cm: &cast::CastMember, dir: &Path, base_name: &str) -> Result<()
     };
     let Some(info) = cast::ShapeInfo::parse(block) else {
         // Not parseable as a shape — fall back to raw .bin so nothing is lost.
-        fs::create_dir_all(dir)?;
-        fs::write(dir.join(format!("{base_name}.bin")), &cm.raw_data)?;
+        write_file(dir, &format!("{base_name}.bin"), &cm.raw_data)?;
         return Ok(());
     };
-    fs::create_dir_all(dir)?;
-    fs::write(dir.join(format!("{base_name}.txt")), info.to_text())?;
+    write_file(dir, &format!("{base_name}.txt"), info.to_text())?;
     Ok(())
 }
 
@@ -1871,14 +1820,12 @@ struct FilmLoopSprite {
 /// sequence for simple playback; the `frame N:` blocks are what the renderer
 /// composes.
 fn export_filmloop(
-    root: &Chunk,
+    index: &FileIndex,
     cm: &cast::CastMember,
     dir: &Path,
     base_name: &str,
     scvw_res: Option<u32>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    fs::create_dir_all(dir)?;
-
     // D5+ cast data: [u32 type][u32 infoSize][u32 dataSize][info][data]. The
     // film loop's data block starts with its initialRect (u16 top, left,
     // bottom, right — big-endian, like the rest of the member data).
@@ -1908,7 +1855,7 @@ fn export_filmloop(
 
     let mut frame_sprites: Vec<Vec<FilmLoopSprite>> = Vec::new();
     if let Some(res) = scvw_res {
-        if let Some(scvw) = root.children_by(b"SCVW").into_iter().find(|c| c.source_id == Some(res)) {
+        if let Some(scvw) = index.chunk(res).filter(|c| c.is(b"SCVW")) {
             frame_sprites = parse_scvw_frames(scvw.data());
         }
     }
@@ -1947,7 +1894,7 @@ fn export_filmloop(
             ));
         }
     }
-    fs::write(dir.join(format!("{base_name}.txt")), out)?;
+    write_file(dir, &format!("{base_name}.txt"), out)?;
     Ok(())
 }
 
@@ -2056,8 +2003,7 @@ fn parse_scvw_frames(data: &[u8]) -> Vec<Vec<FilmLoopSprite>> {
 /// Raw member data (fonts fall back here only when no linked PFR1 XMED payload
 /// exists). The .bin is the member's full CASt data (D5 header + info block).
 fn export_raw(cm: &cast::CastMember, dir: &Path, base_name: &str) -> Result<(), Box<dyn std::error::Error>> {
-    fs::create_dir_all(dir)?;
-    fs::write(dir.join(format!("{base_name}.bin")), &cm.raw_data)?;
+    write_file(dir, &format!("{base_name}.bin"), &cm.raw_data)?;
     Ok(())
 }
 
@@ -2093,6 +2039,61 @@ mod tests {
         let mut pos = 0u64;
         let (chunk, _) = read_chunk(&raw, &mut pos).unwrap();
         chunk
+    }
+
+    #[test]
+    fn write_file_creates_the_folder_and_leaves_unchanged_files_alone() {
+        let dir = std::env::temp_dir().join(format!("sparkd-write-file-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sub = dir.join("cast/bitmaps");
+        write_file(&sub, "a.pal", "one").unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        fs::File::options().write(true).open(sub.join("a.pal")).unwrap().set_modified(old).unwrap();
+
+        write_file(&sub, "a.pal", "one").unwrap();
+        assert_eq!(fs::metadata(sub.join("a.pal")).unwrap().modified().unwrap(), old, "same bytes: not rewritten");
+        write_file(&sub, "a.pal", "tw").unwrap();
+        assert_eq!(fs::read(sub.join("a.pal")).unwrap(), b"tw");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An empty bitmap member is real cast content: furniture uses one to say
+    /// "no part from this angle" (cubie_chair_b_c_0_1_1_2_0 is 0x0). Dropping it
+    /// made the movie fall back to another direction's art — a chair with two
+    /// backrests. Chunks outside the cast list are still skipped.
+    #[test]
+    fn empty_bitmap_members_export_as_a_blank_pixel() {
+        let mut spec = vec![0u8; 28];
+        spec[0] = 0x80;
+        spec[18..22].copy_from_slice(&[0, 12, 0xFF, 0xF8]); // regY 12, regX -8
+        spec[23] = 32;
+        let mut cast_data = Vec::new();
+        for v in [1u32, 4, spec.len() as u32, 0] {
+            cast_data.extend_from_slice(&v.to_be_bytes());
+        }
+        cast_data.extend_from_slice(&spec);
+
+        let mut root = write_chunk(b"RIFX", &[]);
+        root.children.push(write_chunk(b"CAS*", &14u32.to_be_bytes()));
+        for id in [14, 99] {
+            let mut member = write_chunk(b"CASt", &cast_data);
+            member.source_id = Some(id);
+            root.children.push(member);
+        }
+
+        let dir = std::env::temp_dir().join(format!("sparkd-empty-bitmap-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        export_cast_members(&FileIndex::new(&root), &dir, false).unwrap();
+        let mut files: Vec<_> = fs::read_dir(dir.join("bitmaps"))
+            .expect("the member must be exported")
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        assert_eq!(files, ["0001_bitmap_member_14.png", "0001_bitmap_member_14.regpoint"]);
+        let img = image::open(dir.join("bitmaps/0001_bitmap_member_14.png")).unwrap().to_rgba8();
+        assert_eq!((img.dimensions(), img.get_pixel(0, 0).0), ((1, 1), [0, 0, 0, 0]));
+        assert_eq!(fs::read_to_string(dir.join("bitmaps/0001_bitmap_member_14.regpoint")).unwrap(), "regX=-8\nregY=12\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

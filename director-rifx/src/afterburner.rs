@@ -217,21 +217,22 @@ fn read_xfire_header(data: &[u8]) -> Result<AfterburnerFile> {
             let (ils_data, ils_body_offset, fgei_unk) = read_fgei(data, &mut pos)?;
 
             // Walk the ILS buffer: [varint resId][compSize raw bytes] per chunk.
-            let mut ils_chunks: HashMap<u32, Vec<u8>> = HashMap::new();
+            let mut ils_chunks: HashMap<u32, &[u8]> = HashMap::new();
+            let mut sizes: HashMap<u32, usize> = HashMap::new();
+            for e in &resources {
+                sizes.entry(e.resource_id).or_insert(e.compressed_size as usize);
+            }
             let mut ip = 0usize;
             while ip < ils_data.len() {
                 let res_id = match read_varint(&ils_data, &mut ip) {
                     Ok(id) => id,
                     Err(_) => break,
                 };
-                let Some(entry) = resources.iter().find(|e| e.resource_id == res_id) else {
-                    break;
-                };
-                let size = entry.compressed_size as usize;
+                let Some(&size) = sizes.get(&res_id) else { break };
                 if ip + size > ils_data.len() || size > MAX_CHUNK_SIZE {
                     break;
                 }
-                ils_chunks.insert(res_id, ils_data[ip..ip + size].to_vec());
+                ils_chunks.insert(res_id, &ils_data[ip..ip + size]);
                 ip += size;
             }
 
@@ -243,7 +244,7 @@ fn read_xfire_header(data: &[u8]) -> Result<AfterburnerFile> {
                     continue; // 0 = RIFX container, 1 = imap-equivalent, 2 = the ILS itself
                 }
                 let data: Vec<u8> = if let Some(d) = ils_chunks.get(&entry.resource_id) {
-                    d.clone()
+                    d.to_vec()
                 } else {
                     if entry.ils_offset == 0 {
                         continue; // offset was -1 but not present in the ILS walk
@@ -344,23 +345,20 @@ fn inflate(data: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn build_rifx_container(frames: &[(u32, [u8; 4], Vec<u8>)]) -> Vec<u8> {
-    let mut data = Vec::new();
+    // Every frame is padded to an even length, so the body always is too.
+    let body: usize = frames.iter().map(|(_, _, d)| 8 + d.len() + d.len() % 2).sum();
+    let mut out = Vec::with_capacity(body + 8);
+    out.extend_from_slice(b"RIFX");
+    out.extend_from_slice(&(body as u32).to_be_bytes());
     for (_, fourcc, chunk_data) in frames {
-        data.extend_from_slice(fourcc);
-        data.extend_from_slice(&(chunk_data.len() as u32).to_be_bytes());
-        data.extend_from_slice(chunk_data);
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(&(chunk_data.len() as u32).to_be_bytes());
+        out.extend_from_slice(chunk_data);
         if chunk_data.len() % 2 == 1 {
-            data.push(0);
+            out.push(0);
         }
     }
-    if data.len() % 2 == 1 {
-        data.push(0);
-    }
-    let mut wrapped = Vec::with_capacity(data.len() + 8);
-    wrapped.extend_from_slice(b"RIFX");
-    wrapped.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    wrapped.extend_from_slice(&data);
-    wrapped
+    out
 }
 
 // ---------------------------------------------------------------------------

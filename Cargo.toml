@@ -5,3 +5,7 @@ members = [
     "director-core",
     "director-dump",
 ]
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
