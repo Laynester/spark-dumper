@@ -1,6 +1,6 @@
 [package]
 name = "director-core"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 description = "Director/Shockwave file format data types"
 
